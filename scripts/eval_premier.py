@@ -70,6 +70,7 @@ def pilot_runner(pilot, pilot_path, *, workers, max_moves, max_turns, trace=Fals
         sample=False,
         record=(),
         trace=trace,
+        distinct_caps=True,
         max_moves=max_moves,
         max_turns=max_turns,
     )
@@ -92,6 +93,7 @@ def pilot_runner(pilot, pilot_path, *, workers, max_moves, max_turns, trace=Fals
         "engine": {key: value for key, value in engine.items() if key != "source_sha256"},
         "max_turns": max_turns,
         "max_moves": max_moves,
+        "trace": trace,
         "runner": file_digest(ROOT / "src/bolt/play_runner.py"),
         "torch": str(torch.__version__),
         "model_sources": {name: file_digest(ROOT / "src/bolt" / name) for name in ("play_net.py", "play_encoding.py")}

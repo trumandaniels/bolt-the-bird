@@ -380,7 +380,7 @@ def freeze(path, draft, games, cards, catalog, *, seed=42, tables=32, deals=4, s
             "seed_version": SEED_VERSION,
             "passing": list(PASSING),
             "cards": list(cards),
-            "registry": catalog.revision,
+            "registry": catalog.revision_for({"FDN"}),
             "arrays": arrays,
             "panel": {"val": panel},
             "exposure": {
@@ -457,12 +457,17 @@ def read_frozen(path, catalog, *, benchmark=False):
     manifest["id"] = ident
     if benchmark and manifest["scope"] != "benchmark":
         raise ValueError("benchmark requires a full benchmark manifest")
-    if (manifest["version"], manifest["registry"], manifest["seed_version"], manifest["passing"]) != (
-        VERSION,
-        catalog.revision,
-        SEED_VERSION,
-        list(PASSING),
-    ) or manifest["cards"] != list(catalog.names[: len(manifest["cards"])]):
+    fdn = catalog.revision_for({"FDN"})
+    registries = {fdn, catalog.revision}
+    # Version 1 initially fingerprinted the entire multi-set registry. This archived registry
+    # has identical FDN card IDs and support; later-set cards are not in a Premier freeze.
+    if fdn == "c361e4c22f52e62d70cde4743a5e924d7e07287adc7dc5e1f7ce3ed3ccd2a04e":
+        registries.add("ba357622129fc4979b1db1d71ecd2da27f33ee4a8720406508d94ff267b05b1f")
+    if (
+        (manifest["version"], manifest["seed_version"], manifest["passing"]) != (VERSION, SEED_VERSION, list(PASSING))
+        or manifest["registry"] not in registries
+        or manifest["cards"] != list(catalog.names[: len(manifest["cards"])])
+    ):
         raise ValueError("incompatible Premier manifest version, schedule or catalog")
     for item in manifest["arrays"].values():
         for arr in (item, *item["history"]):

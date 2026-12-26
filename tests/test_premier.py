@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 import train_premier as trainer
-from eval_premier import engine_watch
+from eval_premier import engine_watch, pilot_runner
 from train_premier import (
     PROVENANCE,
     budget_action,
@@ -107,6 +107,11 @@ def test_raw_17lands_histories_and_first_decks(tmp_path, monkeypatch):
     assert f.field("train") == {keys["train"][0]: (0,) * 37 + (1,) * 4}
     d, g = m["counts"]["draft"]["train"], m["counts"]["field"]["val"]
     assert d == dict(rows=44, drafts=2, opening_packs=4, complete=1, incomplete_or_invalid_offer=1)
+    # Appended sets do not change the playable FDN registry used by the frozen inputs.
+    extended = Catalog(CARDS, cat.supported, (*(("FDN", name, True) for name in CARDS), ("TDM", "Test Card", True)))
+    assert read_frozen(out, extended).manifest == m
+    with pytest.raises(ValueError, match="incompatible Premier manifest"):
+        read_frozen(out, Catalog(CARDS, frozenset(CARDS[:1])))
     assert g == dict(
         rows=9,
         drafts=6,
@@ -187,6 +192,28 @@ def test_pairing_draw_retries_caps_and_cached_self_comparison(tmp_path):
     exhausted = play_legs(cand[:1], lambda jobs: [{"result": "draw"} for _ in jobs])
     assert len(exhausted[0]["attempts"]) == 4
     assert training_rewards(rows[:4], tables)[0] == [1]
+
+
+def test_premier_replays_paired_games_from_cache_across_chunk_sizes(tmp_path):
+    be = pytest.importorskip("bolt_engine")
+    plains, lions = map(be.index_of, ("Plains", "Savannah Lions"))
+    island, think_twice = map(be.index_of, ("Island", "Think Twice"))
+    table = {"id": "a", "seed": 7, "deals": ["field"]}
+    legs = list(paired_legs(table, (plains,) * 17 + (lions,) * 23, {"field": (island,) * 17 + (think_twice,) * 23}))
+    opts = {"max_moves": 18, "max_turns": 200, "trace": True}
+    serial, identity, _ = pilot_runner("smart-1x2", None, workers=0, **opts)
+    parallel, parallel_identity, _ = pilot_runner("smart-1x2", None, workers=2, chunk=1, **opts)
+    expected = play_legs(legs, serial, identity=identity, fail_on_error=True)
+    assert parallel_identity == identity
+    assert all(row["attempts"][0]["result"] == "move_cap" for row in expected)
+    assert all(len(row["attempts"][0]["actions"]) == 18 for row in expected)
+
+    with Cache(tmp_path / "parallel.sqlite3") as cache:
+        stats = {}
+        actual = play_legs(legs, parallel, identity=identity, cache=cache, stats=stats, fail_on_error=True)
+        assert actual == expected and stats["played_attempts"] == 2
+        assert play_legs(legs, serial, identity=identity, cache=cache, stats=stats, fail_on_error=True) == expected
+        assert stats["played_attempts"] == 0 and stats["cache_hits"] == 2
 
 
 def test_engine_error_stops_later_batches_and_draw_retries(tmp_path):

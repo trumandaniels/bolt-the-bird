@@ -74,6 +74,39 @@ def test_parallel_workers_give_the_same_games():
     assert one["results"] == many["results"]
 
 
+@pytest.mark.parametrize("workers", (1, 2, 4))
+def test_smart_chunks_keep_crossed_games_in_input_order(workers, monkeypatch):
+    from bolt import play_runner
+
+    # Yield futures in reverse submission order, independent of which game finishes first.
+    monkeypatch.setattr(play_runner, "as_completed", reversed)
+    js = [(*job, (301 + i, 901 + i)) for i, job in enumerate(jobs(4))]
+    js.insert(1, js[2])
+    opts = {"seats": ("smart-1x2", "smart-1x2"), "trace": True, "record": (), "max_moves": 18}
+    expected = run_games(None, js, **opts)["results"]
+    timings = []
+    assert run_parallel(None, js, workers=workers, chunk=2, timings=timings, **opts)["results"] == expected
+    assert sum(row["tasks"] for row in timings[0]["workers"].values()) == 3
+    assert timings[0]["wall_seconds"] >= timings[0]["startup_seconds"] + timings[0]["shutdown_seconds"]
+
+
+def test_crash_isolates_failed_job_and_preserves_order():
+    import os
+
+    class CrashJob:
+        def __reduce__(self):
+            return os._exit, (1,)  # exit the spawned worker on receipt, not the parent submitting it
+
+    js = jobs(3)
+    js.insert(2, js[1])
+    opts = {"seats": ("rules", "rules"), "trace": True, "record": (), "max_moves": 18}
+    expected = run_games(None, js, **opts)["results"]
+    js.insert(1, CrashJob())
+    out = run_parallel(None, js, workers=2, chunk=2, isolate=True, retries=0, **opts)["results"]
+    assert out[1] == {"result": "error", "turn": None, "moves": None, "error": "worker process died"}
+    assert out[:1] + out[2:] == expected
+
+
 def test_compact_workers_return_the_same_arrays_as_compacting_afterwards():
     import numpy as np
 
@@ -91,6 +124,17 @@ def test_compact_workers_return_the_same_arrays_as_compacting_afterwards():
 def test_a_game_that_never_ends_its_turn_stops_at_the_move_cap():
     out = run_games(None, jobs(2), seats=("rules", "rules"), max_moves=30)
     assert [r["result"] for r in out["results"]] == ["timeout", "timeout"]
+
+
+def test_premier_preserves_distinct_caps_and_reports_invalid_decks():
+    a, b, seed, first = jobs(1)[0]
+    valid = (a, b, seed, first, (23, 29))
+    invalid = ([100_000] * len(a), *valid[1:])
+    opts = {"seats": ("rules", "rules"), "distinct_caps": True}
+    rows = run_games(None, [valid, invalid], max_moves=18, **opts)["results"]
+    assert rows[0]["result"] == "move_cap" and rows[0]["moves"] == 18
+    assert rows[1]["result"] == "error" and rows[1]["turn"] is None
+    assert run_games(None, [valid], max_turns=0, **opts)["results"][0]["result"] == "turn_cap"
 
 
 def test_labelled_games_follow_the_network_but_record_the_smart_players_choice():

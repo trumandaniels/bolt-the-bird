@@ -14,13 +14,10 @@ that dies (the engine's rare memory corruption) has its share rerun in a fresh p
 import contextlib
 import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor
+import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-
-import bolt_engine as be
-import torch
-
-from bolt.play_encoding import collate, encode
+from time import monotonic, process_time
 
 MAX_TURNS = 200  # the engine's own limit (bolt-cards play.rs)
 # A player can loop inside one turn (activating an ability forever), where the turn limit never
@@ -32,34 +29,79 @@ def _result(g) -> str:
     return g.result()
 
 
-@torch.no_grad()
 def _forward(net, encs, chunk=256):
+    import torch
+
+    from bolt.play_encoding import collate
+
     logits, values = [], []
-    for i in range(0, len(encs), chunk):
-        lg, v = net(collate(encs[i : i + chunk]))
-        logits += list(lg)
-        values += v.tolist()
+    with torch.no_grad():
+        for i in range(0, len(encs), chunk):
+            lg, v = net(collate(encs[i : i + chunk]))
+            logits += list(lg)
+            values += v.tolist()
     return logits, values
 
 
 def run_games(net, jobs, seats=("net", "rules"), sample=True, seed=0, smart=(1, 2), record=None,
-              max_turns=MAX_TURNS, game_offset=0, max_moves=MAX_MOVES, label_with=None, opp_net=None):  # fmt: skip
-    """jobs: (deck_a, deck_b, seed, first). Returns {"results": [{"result", "turn"}], "steps": [...]}.
+              max_turns=MAX_TURNS, game_offset=0, max_moves=MAX_MOVES, label_with=None, opp_net=None,
+              trace=False, distinct_caps=False):  # fmt: skip
+    """Play ordered jobs (deck_a, deck_b, seed, first[, shuffle_seeds]).
+
+    Trace records the played action indices and tactical moves. Premier sets distinct_caps to
+    distinguish a move or turn cap from a genuine draw; other callers keep the timeout result.
 
     label_with=(rollouts, candidates): recorded network steps get the smart player's choice in that
     position as "action" (the label) and the network's own move as "played", which is what the game
     follows (DAgger: the teacher labels the positions the student reaches)."""
+    import bolt_engine as be
+
     record = {i for i, s in enumerate(seats) if s == "net"} if record is None else set(record)
-    # seat "opp": another network (a past checkpoint) samples its moves; it is never recorded
-    gen = torch.Generator().manual_seed(seed)
-    games = [be.Game(a, b, seed=s, first=f) for a, b, s, f in jobs]
-    moves = [0] * len(games)
-    results: list = [None] * len(games)
-    steps = []
-    live = list(range(len(games)))
+    if record or any(seat in ("net", "opp") for seat in seats):
+        import torch
+
+        from bolt.play_encoding import encode
+
+        gen = torch.Generator().manual_seed(seed) if sample else None
+
+    games = []
+    results = [None] * len(jobs)
+    moves = [0] * len(jobs)
+    traces = [[] for _ in jobs] if trace else None
+    key_moves = [[] for _ in jobs] if trace else None
+    steps, live = [], []
+
+    def engine_error(exc):
+        if not isinstance(exc, Exception) and type(exc).__module__ != "pyo3_runtime":
+            raise exc
+        return f"{type(exc).__name__}: {exc}"
+
+    def finish(gi, result, error=None):
+        g = games[gi]
+        row = {"result": result, "turn": g.turn if g is not None else None, "moves": moves[gi]}
+        if error is not None:
+            row["error"] = error
+        if trace:
+            row.update(actions=traces[gi], key_moves=key_moves[gi])
+        results[gi] = row
+
+    for gi, job in enumerate(jobs):
+        try:
+            games.append(be.Game(*job) if len(job) == 4 else be.Game.crossed(*job))
+        except BaseException as exc:
+            games.append(None)
+            finish(gi, "error", engine_error(exc))
+        else:
+            live.append(gi)
 
     def play(gi, i):
-        games[gi].step(i)
+        g = games[gi]
+        if trace:
+            pending = g.pending()
+            if pending in ("ChooseTarget", "DeclareAttackers", "DeclareBlockers", "Decide", "Divide"):
+                key_moves[gi].append([moves[gi], g.turn, g.to_act(), pending, list(g.legal_actions()[i])])
+            traces[gi].append(i)
+        g.step(i)
         moves[gi] += 1
 
     while live:
@@ -69,10 +111,13 @@ def run_games(net, jobs, seats=("net", "rules"), sample=True, seed=0, smart=(1, 
             try:
                 while True:
                     if g.is_over():
-                        results[gi] = {"result": _result(g), "turn": g.turn}
+                        finish(gi, _result(g))
                         break
-                    if g.turn > max_turns or moves[gi] >= max_moves:
-                        results[gi] = {"result": "timeout", "turn": g.turn}
+                    if g.turn > max_turns:
+                        finish(gi, "turn_cap" if distinct_caps else "timeout")
+                        break
+                    if moves[gi] >= max_moves:
+                        finish(gi, "move_cap" if distinct_caps else "timeout")
                         break
                     who = g.to_act()
                     seat = seats[who]
@@ -86,15 +131,16 @@ def run_games(net, jobs, seats=("net", "rules"), sample=True, seed=0, smart=(1, 
                     if seat == "rules":
                         i = g.baseline()
                     else:
-                        i = g.smart(smart[0], smart[1], (jobs[gi][2] * 1_000_003 + moves[gi]) % 2**64)
+                        search = (1, 2) if seat == "smart-1x2" else smart
+                        i = g.smart(*search, (jobs[gi][2] * 1_000_003 + moves[gi]) % 2**64)
                     if who in record:
                         obs = g.observation(who)
                         if len(obs["legal_actions"]) > 1:
                             steps.append({"game": game_offset + gi, "seat": who, "enc": encode(obs, who),
                                           "action": i, "logp": None, "value": None})  # fmt: skip
                     play(gi, i)
-            except Exception:  # an engine error ends that game, not the batch
-                results[gi] = {"result": "error", "turn": g.turn}
+            except BaseException as exc:
+                finish(gi, "error", engine_error(exc))
         if waiting:
             mine = [w for w in waiting if seats[w[1]] == "net"]
             theirs = [w for w in waiting if seats[w[1]] == "opp"]
@@ -119,8 +165,8 @@ def run_games(net, jobs, seats=("net", "rules"), sample=True, seed=0, smart=(1, 
                         steps.append(step)
                 try:
                     play(gi, i)
-                except Exception:
-                    results[gi] = {"result": "error", "turn": games[gi].turn}
+                except BaseException as exc:
+                    finish(gi, "error", engine_error(exc))
         live = [gi for gi in live if results[gi] is None]
     return {"results": results, "steps": steps}
 
@@ -128,9 +174,21 @@ def run_games(net, jobs, seats=("net", "rules"), sample=True, seed=0, smart=(1, 
 def _die_with_parent(parent: int) -> None:
     """Pool initializer: a worker whose parent is gone exits instead of playing on (2026-11-18:
     workers of killed evaluations looped for two hours at full CPU)."""
-    import os
     import threading
     import time
+
+    if sys.platform == "linux":
+        import ctypes
+        import signal
+
+        # The watchdog thread cannot run during a native engine call holding the GIL.
+        pr_set_pdeathsig = 1
+        prctl = ctypes.CDLL(None).prctl
+        installed = prctl(pr_set_pdeathsig, ctypes.c_ulong(signal.SIGKILL), *[ctypes.c_ulong(0)] * 3) == 0
+        if os.getppid() != parent:
+            os._exit(1)
+        if installed:
+            return
 
     def watch():
         while True:
@@ -157,9 +215,12 @@ def _state(net):
 
 
 def _worker(args):
-    torch.set_num_threads(1)
     net_state, jobs, kw = args
     compact = kw.pop("compact", False)
+    if net_state is not None or kw.get("opp_net") is not None or kw.get("record") or compact:
+        import torch
+
+        torch.set_num_threads(1)
     net = _load(net_state)
     if "opp_net" in kw:
         kw["opp_net"] = _load(kw["opp_net"])
@@ -176,33 +237,99 @@ def _worker(args):
     return out
 
 
-def run_parallel(net, jobs, workers=6, chunk=None, seed=0, retries=2, compact=False, **kw):
-    """run_games split across spawn worker processes; results in job order. With compact=True the
-    workers return recorded steps as bolt.play_data arrays ("arrays") instead of "steps"."""
+def _timed_worker(args):
+    start, cpu = monotonic(), process_time()
+    out = _worker(args)
+    return out, (os.getpid(), start, monotonic(), process_time() - cpu)
+
+
+def run_parallel(net, jobs, workers=6, chunk=None, seed=0, retries=2, compact=False, isolate=False, timings=None, **kw):
+    """Run jobs in spawn workers and return results in input order.
+
+    With compact=True, return play-data arrays instead of steps. With isolate=True, retry split
+    chunks after repeated crashes and report only the failed jobs. When provided, timings
+    receives one record per pool lifetime.
+    """
     net_state = _state(net)
     if kw.get("opp_net") is not None:
         kw["opp_net"] = _state(kw["opp_net"])
     chunk = chunk or max(1, -(-len(jobs) // workers))
     parts = {k: jobs[k : k + chunk] for k in range(0, len(jobs), chunk)}
     done: dict = {}
-    for _ in range(retries + 1):
-        todo = [k for k in parts if k not in done]
-        if not todo:
-            break
-        with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn"), initializer=_die_with_parent,
+
+    def collect(pending, count):
+        started = monotonic() if timings is not None else None
+        workers_used = {} if timings is not None else None
+        worker = _worker if timings is None else _timed_worker
+        with ProcessPoolExecutor(count, mp_context=mp.get_context("spawn"), initializer=_die_with_parent,
                                  initargs=(os.getpid(),)) as ex:  # fmt: skip
-            futs = {k: ex.submit(_worker, (net_state, parts[k], {**kw, "seed": seed + k, "game_offset": k, "compact": compact}))
-                    for k in todo}  # fmt: skip
-            for k, f in futs.items():
-                with contextlib.suppress(BrokenProcessPool):  # rerun in a fresh pool
-                    done[k] = f.result()
-    missing = [k for k in parts if k not in done]
-    if missing:
-        raise RuntimeError(f"worker processes kept dying on job chunks {missing}")
+            futs = {}
+            with contextlib.suppress(BrokenProcessPool):
+                for k, part in pending.items():
+                    opts = {**kw, "seed": seed + k, "game_offset": k, "compact": compact}
+                    futs[ex.submit(worker, (net_state, part, opts))] = k
+            for f in as_completed(futs):
+                with contextlib.suppress(BrokenProcessPool):
+                    result = f.result()
+                    if timings is not None:
+                        result, (pid, first, last, cpu) = result
+                        row = workers_used.setdefault(
+                            pid, {"first": first, "last": last, "busy_seconds": 0.0, "cpu_seconds": 0.0, "tasks": 0}
+                        )
+                        row["first"] = min(row["first"], first)
+                        row["last"] = max(row["last"], last)
+                        row["busy_seconds"] += last - first
+                        row["cpu_seconds"] += cpu
+                        row["tasks"] += 1
+                    done[futs[f]] = result
+        if timings is not None:
+            ended = monotonic()
+            finishes = [row["last"] for row in workers_used.values()]
+            timings.append(
+                {
+                    "wall_seconds": ended - started,
+                    "startup_seconds": min(row["first"] for row in workers_used.values()) - started
+                    if finishes
+                    else None,
+                    "finish_gap_seconds": max(finishes) - min(finishes) if finishes else None,
+                    "shutdown_seconds": ended - max(finishes) if finishes else None,
+                    "jobs": sum(map(len, pending.values())),
+                    "submitted_tasks": len(futs),
+                    "workers": {
+                        pid: {**row, "first": row["first"] - started, "last": row["last"] - started}
+                        for pid, row in workers_used.items()
+                    },
+                }
+            )
+
+    pending = parts
+    for _ in range(retries + 1):
+        if not pending:
+            break
+        collect(pending, workers)
+        pending = {k: part for k, part in pending.items() if k not in done}
+    if pending and not isolate:
+        raise RuntimeError(f"worker processes kept dying on job chunks {list(pending)}")
+
+    def isolate_failure(k, part):
+        collect({k: part}, 1)
+        if k in done:
+            return
+        if len(part) > 1:
+            mid = len(part) // 2
+            isolate_failure(k, part[:mid])
+            isolate_failure(k + mid, part[mid:])
+            return
+        result = {"result": "error", "turn": None, "moves": None, "error": "worker process died"}
+        done[k] = {"results": [result], "steps": []}
+
+    for k, part in pending.items():
+        isolate_failure(k, part)
     keys = sorted(done)
     results = [r for k in keys for r in done[k]["results"]]
     if compact:
-        from bolt.play_data import concat
+        from bolt.play_data import concat, to_arrays
 
-        return {"results": results, "arrays": concat([done[k]["arrays"] for k in keys])}
+        arrays = [done[k]["arrays"] for k in keys if "arrays" in done[k]]
+        return {"results": results, "arrays": concat(arrays) if arrays else to_arrays([], results)}
     return {"results": results, "steps": [st for k in keys for st in done[k]["steps"]]}
