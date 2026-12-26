@@ -4,14 +4,67 @@ Packs are real opening packs from the 17lands data (pick 1 of each pack shows th
 we never have to model how Foundations boosters are put together. Seat 0 is the bot under test;
 the other 7 seats are the human-imitation model, sampling picks the way people make them.
 Many tables run at once, batched on the GPU.
+
+Schedules, seeds, and opening packs import without PyTorch; only drafting a table loads it.
 """
 
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import TYPE_CHECKING
+
 import numpy as np
-import torch
 
 from .data import load_picks
 
+if TYPE_CHECKING:
+    import torch
+
 SEATS, ROUNDS, PACK = 8, 3, 14
+PASSING = (1, -1, 1)
+SEED_VERSION = "premier-v1"
+
+
+def keyed_seed(base: int, *parts) -> int:
+    """Derive a CPU-independent stream key from explicit draft/game coordinates."""
+    key = json.dumps([SEED_VERSION, base, *parts], separators=(",", ":")).encode()
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "little")
+
+
+def _choices(logits, variates, temp):
+    import torch
+
+    cdf = (logits / temp).softmax(-1, dtype=torch.float64).cumsum(-1)
+    cdf /= cdf[..., -1:].clone()
+    return torch.searchsorted(cdf, variates[..., None].contiguous(), right=True).squeeze(-1)
+
+
+def compact_pack(pack, size):
+    """Preserve card order and duplicates while removing emptied, noncontiguous slots."""
+    return pack[pack != 0].reshape(*pack.shape[:-1], size)
+
+
+def forced_picks(pack):
+    """A pack offers one legal card if all its nonzero slots contain the same ID."""
+    card = pack.amax(-1)
+    return ((pack == 0) | (pack == card[..., None])).all(-1), card
+
+
+def _frozen_logits(model, pool, pack, pn, pk, skip_forced):
+    if not skip_forced:
+        return model(pool, pack, pn, pk)
+    import torch
+
+    forced, card = forced_picks(pack)
+    free = (~forced).nonzero(as_tuple=True)[0]
+    if len(free) == len(pack):
+        return model(pool, pack, pn, pk)
+    logits = torch.full((len(pack), model.n_cards), -torch.inf, device=pack.device)
+    logits.scatter_(1, card.long()[:, None] - 1, 0.0)
+    if len(free):
+        logits[free] = model(pool[free], pack[free], pn[free], pk[free])
+    return logits
 
 
 def opening_packs(split: str) -> np.ndarray:
@@ -21,7 +74,6 @@ def opening_packs(split: str) -> np.ndarray:
     return p["pack"][m]
 
 
-@torch.no_grad()
 def run_tables(
     packs: np.ndarray,
     n_tables: int,
@@ -31,36 +83,119 @@ def run_tables(
     gen: torch.Generator,
     seat0_greedy: bool = False,
     temp: float = 1.0,
+    *,
+    opening=None,
+    table_seeds=None,
+    trace_all=False,
+    compact=False,
+    skip_forced=False,
 ):
     """Draft n_tables tables. seat0/others: models with the draft-model signature.
 
     Returns pools (T, 8, 42) of ids+1 in pick order, and seat 0's decision log for learning:
-    dict of pool (T*42, 42), pack (T*42, 15), pack_number, pick_number, action (card id).
+    dict of pool (T*42, 42), pack (T*42, 15), pack_number, pick_number, action (card id), and,
+    when seat 0 samples, logits: the sampling policy's score for every card at each pick.
+    Pass materialized opening packs and one seed per table to replay a frozen schedule.
+    trace_all additionally returns offers (T, 42, 8, 15) before selection.
+    compact removes padding before scoring frozen states, without changing stored observations.
+    skip_forced avoids scoring frozen single-choice rows and stores canonical singleton logits.
     """
-    T = n_tables
+    import torch
+
+    if skip_forced and opening is None:
+        raise ValueError("skipping forced picks requires a frozen schedule")
+    with torch.no_grad():
+        return _run_tables(
+            packs,
+            n_tables,
+            seat0,
+            others,
+            device,
+            gen,
+            seat0_greedy,
+            temp,
+            opening,
+            table_seeds,
+            trace_all,
+            compact,
+            skip_forced,
+        )
+
+
+def _run_tables(
+    packs, T, seat0, others, device, gen, seat0_greedy, temp, opening, table_seeds, trace_all, compact, skip_forced
+):
+    import torch
+
     pools = torch.zeros(T, SEATS, ROUNDS * PACK, dtype=torch.int16, device=device)
-    log = {k: [] for k in ("pool", "pack", "pack_number", "pick_number", "action")}
-    all_packs = torch.as_tensor(packs, device=device)
-    for rnd in range(ROUNDS):
-        idx = torch.randint(len(packs), (T * SEATS,), generator=gen, device="cpu").to(device)
-        cur = all_packs[idx].reshape(T, SEATS, -1).clone()
-        direction = 1 if rnd % 2 == 0 else -1
+    log = {k: [] for k in ("pool", "pack", "pack_number", "pick_number", "action", "logits")}
+    offers = []
+    frozen = opening is not None
+    if frozen:
+        opening = torch.as_tensor(opening, device=device)
+        if (
+            opening.shape != (T, ROUNDS, SEATS, PACK + 1)
+            or table_seeds is None
+            or len(table_seeds) != T
+            or not ((opening > 0).sum(-1) == PACK).all()
+        ):
+            raise ValueError("frozen draft needs 24 full opening packs and one stream seed per table")
+        # Use 53 bits so division never rounds a variate up to 1.
+        variates = torch.tensor(
+            [
+                (keyed_seed(seed, "seat0" if s == 0 else "neighbor", r, p, s) >> 11) / 2**53
+                for seed in table_seeds
+                for r in range(ROUNDS)
+                for p in range(PACK)
+                for s in range(SEATS)
+            ],
+            dtype=torch.float64,
+            device=device,
+        ).reshape(T, ROUNDS, PACK, SEATS)
+    else:
+        all_packs = torch.as_tensor(packs, device=device)
+    for rnd, direction in enumerate(PASSING):
+        if frozen:
+            cur = opening[:, rnd].clone()
+        else:
+            idx = torch.randint(len(packs), (T * SEATS,), generator=gen, device="cpu").to(device)
+            cur = all_packs[idx].reshape(T, SEATS, -1).clone()
         for k in range(PACK):
             pos = rnd * PACK + k
-            pool_in = pools[:, :, : ROUNDS * PACK].reshape(T * SEATS, -1)
-            pack_in = cur.reshape(T * SEATS, -1)
             pn = torch.full((T * SEATS,), rnd, dtype=torch.int8, device=device)
             pk = torch.full((T * SEATS,), k, dtype=torch.int8, device=device)
-            logits = others(pool_in, pack_in, pn, pk).reshape(T, SEATS, -1)
-            l0 = seat0(pools[:, 0], cur[:, 0], pn[:T], pk[:T])
-            logits[:, 0] = l0
-            if seat0_greedy:
-                choice0 = l0.argmax(1)
+            if frozen:
+                pool = pools[:, :, :pos] if compact else pools
+                pack = compact_pack(cur, PACK - k) if compact else cur
+                l0 = _frozen_logits(seat0, pool[:, 0], pack[:, 0], pn[:T], pk[:T], skip_forced)
+                l_other = _frozen_logits(
+                    others,
+                    pool[:, 1:].reshape(T * (SEATS - 1), pool.shape[-1]),
+                    pack[:, 1:].reshape(T * (SEATS - 1), pack.shape[-1]),
+                    pn[: T * (SEATS - 1)],
+                    pk[: T * (SEATS - 1)],
+                    skip_forced,
+                ).reshape(T, SEATS - 1, -1)
+                u = variates[:, rnd, k]
+                choice0 = l0.argmax(1) if seat0_greedy else _choices(l0, u[:, 0].contiguous(), temp)
+                choice = _choices(l_other, u[:, 1:].contiguous(), 1.0)
+                if not seat0_greedy:
+                    log["logits"].append(l0 / temp)
             else:
-                choice0 = torch.multinomial(torch.softmax(l0 / temp, 1).cpu(), 1, generator=gen).squeeze(1).to(device)
-            probs = torch.softmax(logits[:, 1:].reshape(T * (SEATS - 1), -1), 1).cpu()
-            choice = torch.multinomial(probs, 1, generator=gen).squeeze(1).to(device).reshape(T, SEATS - 1)
+                logits = others(pools.reshape(T * SEATS, -1), cur.reshape(T * SEATS, -1), pn, pk).reshape(T, SEATS, -1)
+                l0 = seat0(pools[:, 0], cur[:, 0], pn[:T], pk[:T])
+                if seat0_greedy:
+                    choice0 = l0.argmax(1)
+                else:
+                    choice0 = (
+                        torch.multinomial(torch.softmax(l0 / temp, 1).cpu(), 1, generator=gen).squeeze(1).to(device)
+                    )
+                    log["logits"].append(l0 / temp)
+                probs = torch.softmax(logits[:, 1:].reshape(T * (SEATS - 1), -1), 1).cpu()
+                choice = torch.multinomial(probs, 1, generator=gen).squeeze(1).to(device).reshape(T, SEATS - 1)
             choice = torch.cat([choice0[:, None], choice], 1)  # (T, 8) card ids
+            if trace_all:
+                offers.append(cur)
             log["pool"].append(pools[:, 0].clone())
             log["pack"].append(cur[:, 0].clone())
             log["pack_number"].append(pn[:T])
@@ -68,16 +203,22 @@ def run_tables(
             log["action"].append(choice0)
             # take the card: clear the first matching slot in each pack
             match = cur == (choice[..., None] + 1).to(cur.dtype)
+            if frozen and not match.any(-1).all():
+                raise ValueError(f"illegal simulated pick at round {rnd}, pick {k}")
             first = match & (match.cumsum(-1) == 1)
             cur = cur.masked_fill(first, 0)
             pools[:, :, pos] = (choice + 1).to(torch.int16)
             cur = torch.roll(cur, direction, dims=1)
-    log = {k: torch.stack(v, 1).reshape(T * ROUNDS * PACK, *v[0].shape[1:]) for k, v in log.items()}
+    log = {k: torch.stack(v, 1).reshape(T * ROUNDS * PACK, *v[0].shape[1:]) for k, v in log.items() if v}
+    if trace_all:
+        log["offers"] = torch.stack(offers, 1)
     return pools, log
 
 
 def pools_to_counts(pools: torch.Tensor, n_cards: int) -> np.ndarray:
     """(..., 42) ids+1 -> (..., n_cards) counts."""
+    import torch
+
     flat = pools.reshape(-1, pools.shape[-1]).long()
     out = torch.zeros(flat.shape[0], n_cards + 1, device=flat.device)
     out.scatter_add_(1, flat, torch.ones_like(flat, dtype=torch.float32))
