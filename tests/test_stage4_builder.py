@@ -1,0 +1,325 @@
+import gzip
+from csv import writer
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from train_builder import _strength_validation, supervised
+
+from bolt.builder_checkpoint import load
+from bolt.builder_data import freeze_builder, read_builder
+from bolt.builder_eval import offline_report, outcome_batches, paired_report
+from bolt.cards import BASIC_OF, CardInfo
+from bolt.data import split_of
+from bolt.deck_builder import DeckBuilder, legal_deck
+from bolt.deck_strength import DeckStrength, OutcomeData, prediction_metrics, write_outcomes
+from bolt.judge import DeckJudge
+from bolt.play_arena import Catalog, fingerprint
+from bolt.premier import deck_ids
+from bolt.premier_data import freeze, read_frozen
+
+
+@pytest.fixture
+def card_info():
+    info = [
+        {"name": x, "color": color, "rarity": "rare", "types": ["Sorcery"]}
+        for x, color in [("Alpha, the Third", "W"), ("Beta", "U"), ("Gamma", "R"), ("Unsupported", "G")]
+    ]
+    info.append({"name": "Utility", "color": "", "rarity": "common", "types": ["Land"]})
+    info.extend(
+        {"name": name, "color": "", "rarity": "basic", "types": ["Land"], "produces": c} for c, name in BASIC_OF.items()
+    )
+    return CardInfo(info=info)
+
+
+def _catalog(cards):
+    return Catalog(tuple(cards.names), frozenset(name for name in cards.names if name != "Unsupported"))
+
+
+def _keys(split, n):
+    return [f"draft{i}" for i in range(1000) if split_of(f"draft{i}") == split][:n]
+
+
+def _csv(path, header, rows):
+    with gzip.open(path, "wt", newline="") as f:
+        w = writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+    return path
+
+
+def test_join_complete_histories_by_first_game_and_train_one_fixture_epoch(tmp_path, card_info, monkeypatch):
+    cards = card_info
+    catalog = _catalog(cards)
+    monkeypatch.setattr("bolt.premier_data.CHUNK", 9)
+    monkeypatch.setattr("bolt.builder_data.SHARD", 1)
+    picks, games, target = [], [], {}
+    plains = cards.basic_id["W"]
+    date = "2024-12-01"
+
+    def history(key, size, rank):
+        for i in range(size):
+            rnd, pick = divmod(i, 14)
+            packs = [14 - pick] + [0] * (cards.n - 1)
+            pool = [i] + [0] * (cards.n - 1)
+            picks.append((key, date, rank, rnd, pick, cards.names[0], *packs, *pool))
+
+    def game(key, rank, match, first, count, basics, beta=0, unknown=0, unsupported=0):
+        deck = [0] * cards.n
+        deck[0], deck[1], deck[3], deck[plains] = count, beta, unsupported, basics
+        games.append((key, date, rank, match, first, "W", "", *deck, unknown))
+
+    for i, split in enumerate(("train", "val", "test")):
+        good, mythic, later, conflict, dup, over, outside, incomplete, negative, unsupported = _keys(split, 10)
+        target[split] = good
+        for key in (good, mythic, later, conflict, dup, over, outside, negative, unsupported):
+            history(key, 42, "gold" if key != mythic else "mythic")
+        history(incomplete, 41, "gold")
+        game(good, "gold", 2, 1, 1, 39)
+        game(good, "gold", 1, 1, 19 + i, 21 - i)
+        game(good, "gold", 1, 1, 19 + i, 21 - i)
+        game(mythic, "mythic", 1, 1, 8 + i, 35)
+        game(later, "diamond", 1, 2, 14, 26)
+        game(conflict, "gold", 1, 1, 15, 25)
+        game(conflict, "gold", 1, 1, 14, 26)
+        game(dup, "platinum", 1, 1, 16, 24)
+        game(over, "silver", 1, 1, 18, 21, beta=1)
+        game(outside, "silver", 1, 1, 18, 21, unknown=1)
+        game(negative, "gold", 1, 1, -1, 41)
+        game(unsupported, "gold", 1, 1, 18, 21, unsupported=1)
+        game(incomplete, "gold", 1, 1, 11, 29)
+    raw_p = _csv(
+        tmp_path / "picks.csv.gz",
+        [
+            "draft_id",
+            "draft_time",
+            "rank",
+            "pack_number",
+            "pick_number",
+            "pick",
+            *(f"pack_card_{c}" for c in cards.names),
+            *(f"pool_{c}" for c in cards.names),
+        ],
+        picks,
+    )
+    raw_g = _csv(
+        tmp_path / "games.csv.gz",
+        [
+            "draft_id",
+            "draft_time",
+            "rank",
+            "match_number",
+            "game_number",
+            "main_colors",
+            "splash_colors",
+            *(f"deck_{c}" for c in cards.names),
+            "deck_Other",
+        ],
+        games[::2] + games[1::2],
+    )
+    premier_path = tmp_path / "premier"
+    freeze(
+        premier_path,
+        raw_p,
+        raw_g,
+        cards.names,
+        catalog,
+        scope="fixture",
+        tables=2,
+        deals=1,
+        excluded_ids=[target["test"]],
+    )
+    frozen = read_frozen(premier_path, catalog)
+    path = tmp_path / "builder"
+    manifest = freeze_builder(path, frozen, raw_g, cards, catalog)
+    assert manifest["ranks"] == {"train": {"gold": 1}, "val": {"gold": 1}, "test": {}}
+    assert manifest["counts"]["train"] == {
+        "complete": 9,
+        "missing_first_game": 1,
+        "conflicting_first_game": 1,
+        "not_40_cards": 1,
+        "pool_mismatch": 1,
+        "illegal_or_unsupported": 3,
+        "cross_split_exact_deck": 1,
+        "retained": 1,
+    }
+    assert sum(next(iter(frozen.field("train").values())).count(c) for c in range(cards.n)) == 43
+    data = read_builder(path, cards, catalog)
+    for i, split in enumerate(("train", "val")):
+        [(ids, pool, main)] = data.batches(split, 1, with_ids=True)
+        assert ids.tolist() == [target[split]]
+        assert pool[0, 0] == 42 and pool.sum() == 42
+        assert main[0, 0] == 19 + i and main[0, plains] == 21 - i
+    assert not list(data.batches("test", 1))
+
+    config = SimpleNamespace(data=path, out=tmp_path / "deck.pt", epochs=1, limit=1, batch=1, lr=1e-3, seed=1)
+    supervised(config, cards, catalog)
+    model, meta = load(config.out, "builder", cards, catalog)
+    assert meta["provenance"]["dataset"] == manifest["id"]
+    report = offline_report(data.batches("val", 1), model.build, cards)
+    assert report["pools"] == 1 and report["legality"] == 1.0
+    assert report["inference_ms_per_deck"] > 0 and report["peak_tree_rss_mib"] > 0
+    with pytest.raises(ValueError, match="incompatible checkpoint kind"):
+        load(config.out, "strength", cards, catalog)
+    with (path / manifest["arrays"]["val"][0]["file"]).open("ab") as f:
+        f.write(b"changed")
+    with pytest.raises(ValueError, match="changed builder shard"):
+        list(data.batches("val", 1))
+
+
+def test_decoding_keeps_copies_splashes_utility_and_variable_lands(card_info):
+    cards = card_info
+    model = DeckBuilder(cards, d=8, heads=2, layers=1, dropout=0).eval()
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        model.keep.bias[0] = 30
+        model.lands.bias[20] = 2000
+    pool = np.array([18, 6, 8, 4, 6, 0, 0, 0, 0, 0])
+    allowed = np.array([c != "Unsupported" for c in cards.names])
+    normal = model.build(np.stack((pool, np.zeros_like(pool))), allowed=allowed)
+    assert normal[0, :3].min() > 0 and normal[0, 4] == 6 and normal[0, 3] == 0
+    assert normal[0, cards.land].sum() == 20 and normal[1, cards.land].sum() == 40
+    assert all(legal_deck(d, p, cards, allowed=allowed) for d, p in zip(normal, (pool, pool * 0), strict=True))
+    with torch.no_grad():
+        model.lands.bias.zero_()
+        model.lands.bias[23] = 2000
+    assert model.build(pool[None], allowed=allowed)[0, cards.land].sum() == 23
+    assert not legal_deck(normal[0].astype(float) + 0.1, pool, cards)
+    assert not legal_deck(normal[0], pool * 0, cards)
+    loss = model.loss(np.stack((pool, pool * 0)), normal)
+    loss.backward()
+    assert torch.isfinite(loss) and model.keep.bias.grad.abs().sum() > 0
+    assert model.basics.bias.grad.abs().sum() > 0 and model.lands.bias.grad.abs().sum() > 0
+
+
+def test_set_encoder_is_invariant_to_catalog_token_order(card_info):
+    cards = card_info
+    order = np.arange(cards.n)[::-1].copy()
+    permuted = CardInfo(info=[cards.info[i] for i in order])
+    model = DeckBuilder(cards, d=8, heads=2, layers=1, dropout=0).eval()
+    reordered = DeckBuilder(permuted, **model.config).eval()
+    state = model.state_dict()
+    state["card.weight"] = state["card.weight"][order]
+    reordered.load_state_dict(state)
+    pool = torch.tensor([[9, 6, 8, 4, 1, 1, 0, 0, 0, 0], [2, 0, 3, 0, 8, 0, 0, 0, 0, 1]])
+    with torch.inference_mode():
+        ids, count, keep, basic, land = model(pool)
+        rids, rcount, rkeep, rbasic, rland = reordered(pool[:, order])
+    torch.testing.assert_close(rbasic, basic)
+    torch.testing.assert_close(rland, land)
+    remapped = torch.from_numpy(order)[rids]
+    for i in range(len(pool)):
+        a, b = count[i] > 0, rcount[i] > 0
+        assert set(ids[i, a].tolist()) == set(remapped[i, b].tolist())
+        torch.testing.assert_close(keep[i, a], rkeep[i, b][remapped[i, b].argsort()])
+
+
+def test_search_retains_control_and_exploration_and_improves_by_legal_swap(card_info):
+    cards = card_info
+    torch.manual_seed(123)
+    model = DeckBuilder(cards, d=8, heads=2, layers=1, dropout=0).eval()
+    pool = np.array([18, 6, 8, 0, 6, 0, 0, 0, 0, 0])
+    control = np.zeros(cards.n, dtype=np.uint8)
+    control[2], control[cards.basic_id["W"]] = 8, 32
+    baseline = model.candidates(pool, incumbent=control, seed=12)
+    target = cards.basic_id["R"]
+
+    def rank(deck):
+        return deck[:, target].astype(float)
+
+    improved = model.candidates(pool, incumbent=control, scorer=rank, seed=12, steps=2)
+    replay = model.candidates(pool, incumbent=control, scorer=rank, seed=12, steps=2)
+    assert all(np.array_equal(improved[k], d) for k, d in replay.items())
+    assert np.array_equal(improved["incumbent"], control)
+    assert np.array_equal(improved["exploration"], baseline["exploration"])
+    assert len(improved) == len({d.tobytes() for d in improved.values()}) == 4
+    assert all(legal_deck(d, pool, cards) for d in improved.values())
+    assert improved["learned"][target] > baseline["learned"][target]
+
+
+def test_outcome_pipeline_uses_physical_seats_split_and_pilot(tmp_path, card_info):
+    cards = card_info
+    catalog = _catalog(cards)
+    first, opponent = _keys("train", 2)
+    pool, decks = np.zeros((1, cards.n), dtype=np.uint8), np.zeros((1, cards.n), dtype=np.uint8)
+    pool[0, 0] = 42
+    decks[0, 0], decks[0, cards.basic_id["W"]] = 22, 18
+    entries = {first: deck_ids(decks[0]), opponent: (cards.basic_id["U"],) * 41}
+    data = SimpleNamespace(batches=lambda *_, **__: [(np.array([first]), pool, decks)])
+    protocol = {"pilot": "fixture-pilot"}
+
+    def play(jobs):
+        return [{"result": f"p{job[3]}"} if job[3] == 0 else {"result": "move_cap"} for job in jobs]
+
+    batches = outcome_batches(
+        data,
+        "train",
+        entries,
+        None,
+        cards,
+        allowed=None,
+        scorer=None,
+        play=play,
+        identity=protocol,
+        cache=None,
+        deals=2,
+        seed=42,
+        pool_batch=1,
+        game_batch=8,
+        limit=1,
+    )
+    path = tmp_path / "outcomes"
+    written = write_outcomes(
+        path,
+        cards,
+        catalog,
+        split="train",
+        source={"premier": "fixture", "scope": "fixture"},
+        pilot=protocol,
+        batches=batches,
+    )
+    assert written["outcomes"] == {"p0": 2, "move_cap": 2}
+    assert written["pilot_id"] == fingerprint(protocol)
+    loaded = OutcomeData(path, cards, catalog)
+    [(a, b, start, won, kind)] = loaded.batches(2)
+    assert ((a.sum(1) + b.sum(1)) == 81).all()
+    assert ((a.sum(1) == 40) ^ (b.sum(1) == 40)).all()
+    assert start.tolist() == [0, 0] and won.tolist() == [True, True] and kind.tolist() == ["human", "human"]
+    scorer = DeckStrength(cards.n, [written["pilot_id"]], d=8)
+    with torch.no_grad():
+        scorer.play_advantage.fill_(0.5)
+    ta, tb, tf = (torch.as_tensor(x) for x in (a, b, start))
+    torch.testing.assert_close(scorer(ta, tb, tf, 0), -scorer(tb, ta, 1 - tf, 0))
+    loss, metrics = _strength_validation(scorer, DeckJudge(cards.n).eval(), [loaded], [written["pilot_id"]], 2)
+    assert loss > 0 and metrics["human"]["old_judge"]["games"] == 2
+    assert prediction_metrics([0, 1, 1, 2], [0, 1, 0, 1])["auc"] == 0.875
+    with pytest.raises(ValueError, match="only contain training or development"):
+        write_outcomes(tmp_path / "test", cards, catalog, split="test", source={}, pilot=protocol, batches=[])
+
+
+def test_paired_builder_uses_identical_pool_field_and_starts(card_info):
+    cards = card_info
+    deck = np.zeros(cards.n, dtype=np.uint8)
+    deck[0], deck[cards.basic_id["W"]] = 23, 17
+    tables = [{"id": f"t{i}", "seed": i, "sources": [f"draft{i}"], "deals": ["o"]} for i in range(2)]
+    records = {t["id"]: {"table": t["id"], "pools": [[1] * 42] * 8, "deck_counts": deck.tolist()} for t in tables}
+    model = DeckBuilder(cards, d=8, heads=2, layers=1, dropout=0).eval()
+
+    def rank(decks):
+        return -(np.abs(decks.astype(int) - deck)).sum(1)
+
+    def play(jobs):
+        return [{"result": "turn_cap"} if job[3] == 0 else {"result": "p1"} for job in jobs]
+
+    report, played = paired_report(
+        tables, {"o": (1,) * 40}, records, model, cards, scorer=rank, play=play, identity="fixture"
+    )
+    assert report["selected"] == {"incumbent": 2}
+    assert report["scores"]["challenger"]["gain_bounds"] == [0.0, 0.0]
+    assert report["scores"]["exploration"]["gain_bounds"] == [-0.5, 0.5]
+    for control, candidate in zip(played["incumbent"], played["exploration"], strict=True):
+        assert control["seat"] == candidate["seat"] and control["on_play"] == candidate["on_play"]
+        assert control["jobs"][0][2:] == candidate["jobs"][0][2:]
+        assert control["jobs"][0][1 - control["seat"]] == candidate["jobs"][0][1 - control["seat"]]
