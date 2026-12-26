@@ -1,9 +1,37 @@
 import torch
 
 from bolt.judge import DeckJudge
-from bolt.rl import masked_kl
+from bolt.models import DraftTransformer
+from bolt.rl import masked_kl, packed_draft_scorer
 
 INF = float("-inf")
+
+
+def test_round_packing_preserves_mixed_minibatch_masks_scores_and_gradients():
+    torch.manual_seed(18)
+    model = DraftTransformer(7, d=8, layers=1, heads=2).eval()
+    log = {
+        "pool": torch.zeros((5, 42), dtype=torch.int16),
+        "pack": torch.zeros((5, 15), dtype=torch.int16),
+        "pack_number": torch.tensor([0, 2, 1, 2, 0]),
+        "pick_number": torch.tensor([0, 7, 12, 13, 3]),
+    }
+    for i, (rnd, pick) in enumerate(zip(log["pack_number"], log["pick_number"], strict=True)):
+        log["pool"][i, : 14 * rnd + pick] = torch.randint(1, 8, (14 * rnd + pick,))
+        log["pack"][i, torch.randperm(15)[: 14 - pick]] = torch.arange(14 - pick, dtype=torch.int16) % 3 + 1
+    idx = torch.tensor([2, 0, 3, 1, 4])
+    args = tuple(col[idx] for col in log.values())
+    expected = model(*args)
+    actual = packed_draft_scorer(log)(model, idx)
+    mask = expected.isfinite()
+    assert torch.equal(mask, actual.isfinite())
+    torch.testing.assert_close(actual[mask], expected[mask], atol=1e-6, rtol=1e-5)
+    expected_lp, actual_lp = expected.log_softmax(1)[:, 0], actual.log_softmax(1)[:, 0]
+    torch.testing.assert_close(actual_lp, expected_lp, atol=1e-6, rtol=1e-5)
+    expected_grads = torch.autograd.grad(expected_lp.sum(), tuple(model.parameters()))
+    actual_grads = torch.autograd.grad(actual_lp.sum(), tuple(model.parameters()))
+    for a, b in zip(actual_grads, expected_grads, strict=True):
+        torch.testing.assert_close(a, b, atol=2e-6, rtol=1e-5)
 
 
 def test_kl_is_zero_for_identical_policies():

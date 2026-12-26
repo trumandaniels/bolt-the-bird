@@ -2,6 +2,40 @@
 
 import torch
 
+from .sim import PACK, ROUNDS
+
+
+def packed_draft_scorer(log):
+    """Pack the collected rows once, then score each minibatch in its original row order."""
+    round_number = log["pack_number"]
+    local = torch.empty_like(round_number, dtype=torch.long)
+    by_round = {}
+    for rnd in range(ROUNDS):
+        rows = (round_number == rnd).nonzero(as_tuple=True)[0]
+        if not len(rows):
+            continue
+        width = PACK * (rnd + 1)
+        padded = torch.cat((log["pool"][rows, : width - 1], log["pack"][rows]), dim=1)
+        by_round[rnd] = padded[padded != 0].reshape(len(rows), width)
+        local[rows] = torch.arange(len(rows), device=rows.device)
+
+    def score(model, idx):
+        rounds = round_number[idx]
+        groups, scores = [], []
+        for rnd, cards in by_round.items():
+            pos = (rounds == rnd).nonzero(as_tuple=True)[0]
+            if len(pos) == 0:
+                continue
+            rows = idx[pos]
+            logits = model.packed_scores(cards[local[rows]], round_number[rows], log["pick_number"][rows])
+            if len(pos) == len(idx):
+                return logits
+            groups.append(pos)
+            scores.append(logits)
+        return torch.cat(scores)[torch.cat(groups).argsort()]
+
+    return score
+
 
 def masked_kl(logits: torch.Tensor, ref_logits: torch.Tensor) -> torch.Tensor:
     """KL(policy || ref) per row, over the cards actually in the pack.

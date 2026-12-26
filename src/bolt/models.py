@@ -66,5 +66,17 @@ class DraftTransformer(nn.Module):
         logits = self.head(h[:, 1 + pool.shape[1] :]).squeeze(-1)
         return to_vocab(logits, pack, self.n_cards)
 
+    def packed_scores(self, cards, pack_number, pick_number):
+        """Score a round-width batch of nonzero pool cards followed by offered cards."""
+        positions = pack_number.long() * 14 + pick_number.long()
+        in_pack = torch.arange(cards.shape[1], device=cards.device) >= positions[:, None]
+        tokens = self.card(cards.long()) + self.kind(in_pack.long() + 1)
+        position = self.pos(positions)[:, None] + self.kind.weight[0]
+        h = self.encoder(torch.cat([position, tokens], 1))
+        # Only the last 14 tokens can be offered cards. Earlier pool tokens still contribute to attention.
+        pack = cards[:, -14:].masked_fill(~in_pack[:, -14:], 0)
+        logits = self.head(self.norm(h[:, -14:])).squeeze(-1)
+        return to_vocab(logits, pack, self.n_cards)
+
 
 MODELS = {"mlp": PoolMLP, "transformer": DraftTransformer}
