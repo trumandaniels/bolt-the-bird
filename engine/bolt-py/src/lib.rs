@@ -148,6 +148,23 @@ pub struct Game {
 const MAX_LOG: usize = 200_000;
 
 impl Game {
+    fn with_shuffles(
+        deck_a: Vec<usize>,
+        deck_b: Vec<usize>,
+        seed: u64,
+        first: usize,
+        shuffles: Option<[u64; 2]>,
+    ) -> PyResult<Self> {
+        check_decks(&deck_a, &deck_b, first)?;
+        let mut g = Game {
+            g: Core::new_with_shuffles(bolt_cards::fdn(), [&deck_a, &deck_b], seed, first, shuffles),
+            legal: Vec::new(),
+            log: Vec::new(),
+        };
+        g.refresh();
+        Ok(g)
+    }
+
     fn refresh(&mut self) {
         self.legal = if self.g.is_over() {
             Vec::new()
@@ -163,25 +180,19 @@ impl Game {
     #[new]
     #[pyo3(signature = (deck_a, deck_b, seed, first = 0))]
     fn new(deck_a: Vec<usize>, deck_b: Vec<usize>, seed: u64, first: usize) -> PyResult<Self> {
-        let defs = bolt_cards::fdn();
-        let mask = bolt_cards::supported_mask();
-        for &c in deck_a.iter().chain(&deck_b) {
-            if c >= mask.len() || !mask[c] {
-                return Err(PyValueError::new_err(format!(
-                    "card {c} is not a supported FDN card"
-                )));
-            }
-        }
-        if first > 1 {
-            return Err(PyValueError::new_err("first must be 0 or 1"));
-        }
-        let mut g = Game {
-            g: Core::new(defs, [&deck_a, &deck_b], seed, first),
-            legal: Vec::new(),
-            log: Vec::new(),
-        };
-        g.refresh();
-        Ok(g)
+        Self::with_shuffles(deck_a, deck_b, seed, first, None)
+    }
+
+    /// A crossed deal: each deck uses its own shuffle seed, independently of its seat.
+    #[staticmethod]
+    fn crossed(
+        deck_a: Vec<usize>,
+        deck_b: Vec<usize>,
+        seed: u64,
+        first: usize,
+        shuffles: [u64; 2],
+    ) -> PyResult<Self> {
+        Self::with_shuffles(deck_a, deck_b, seed, first, Some(shuffles))
     }
 
     /// The legal actions now, as `(kind, a, b, c)` tuples. `step(i)` applies the i-th.
@@ -652,6 +663,22 @@ fn card_names() -> Vec<String> {
     bolt_cards::fdn().iter().map(|d| d.name.clone()).collect()
 }
 
+/// `(expansion, name, playable)` in native card order. Tokens have no expansion.
+#[pyfunction]
+fn catalog_entries(py: Python<'_>) -> PyResult<Bound<'_, PyList>> {
+    let defs = bolt_cards::fdn();
+    let mask = bolt_cards::supported_mask();
+    PyList::new(
+        py,
+        defs.iter().enumerate().map(|(i, card)| {
+            let (expansion, playable) = mask
+                .get(i)
+                .map_or((None, false), |&playable| (Some("FDN"), playable));
+            (expansion, card.name.as_str(), playable)
+        }),
+    )
+}
+
 /// The card number of an FDN card, by exact name.
 #[pyfunction]
 fn index_of(name: &str) -> PyResult<usize> {
@@ -668,6 +695,7 @@ fn supported() -> Vec<&'static str> {
 fn bolt_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Game>()?;
     m.add_function(wrap_pyfunction!(card_names, m)?)?;
+    m.add_function(wrap_pyfunction!(catalog_entries, m)?)?;
     m.add_function(wrap_pyfunction!(play_baseline, m)?)?;
     m.add_function(wrap_pyfunction!(play_games, m)?)?;
     m.add_function(wrap_pyfunction!(index_of, m)?)?;

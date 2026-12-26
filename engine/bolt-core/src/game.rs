@@ -714,6 +714,7 @@ pub struct Game {
     /// Consecutive priority passes with no action between them (CR 117.4).
     passes: u8,
     rng: Rng,
+    library_rng: Option<[Rng; 2]>,
     events: Vec<Event>,
     /// Commander (CR 903): the command zone, each player's commander, how many times each player
     /// has cast theirs from the command zone (the tax), and the combat damage each player has taken
@@ -732,14 +733,25 @@ impl Game {
     /// Starts a game: shuffles both decks, draws opening hands, and asks `first` about a mulligan.
     /// `decks` hold indices into `defs`.
     pub fn new(defs: Arc<Vec<CardDef>>, decks: [&[usize]; 2], seed: u64, first: PlayerId) -> Game {
+        Self::new_with_shuffles(defs, decks, seed, first, None)
+    }
+
+    /// Use independent library shuffle streams that follow their decks when seats change.
+    /// Without shuffle seeds, preserve the original single-stream game.
+    pub fn new_with_shuffles(
+        defs: Arc<Vec<CardDef>>,
+        decks: [&[usize]; 2],
+        seed: u64,
+        first: PlayerId,
+        shuffles: Option<[u64; 2]>,
+    ) -> Game {
         let mut g = Game::empty(defs, seed, first);
+        g.library_rng = shuffles.map(|seeds| seeds.map(Rng::new));
         for (p, deck) in decks.iter().enumerate() {
             for &d in deck.iter() {
                 g.add_card(p, d, Zone::Library);
             }
-            let mut lib = std::mem::take(&mut g.players[p].library);
-            g.rng.shuffle(&mut lib);
-            g.players[p].library = lib;
+            g.shuffle_library(p);
             for _ in 0..HAND_SIZE {
                 g.draw(p);
             }
@@ -837,6 +849,7 @@ impl Game {
             auto_pass: true,
             passes: 0,
             rng: Rng::new(seed),
+            library_rng: None,
             events: Vec::new(),
             command: Vec::new(),
             commanders: [None, None],
@@ -1483,9 +1496,7 @@ impl Game {
             }
         }
         if shuffle {
-            let mut lib = std::mem::take(&mut self.players[owner].library);
-            self.rng.shuffle(&mut lib);
-            self.players[owner].library = lib;
+            self.shuffle_library(owner);
         }
         self.events.push(Event::Moved { card: id, from, to });
         self.zone_triggers(id, from, to, last_controller);
@@ -2938,9 +2949,7 @@ impl Game {
                 for c in self.players[p].hand.clone() {
                     self.move_to(c, Zone::Library);
                 }
-                let mut lib = std::mem::take(&mut self.players[p].library);
-                self.rng.shuffle(&mut lib);
-                self.players[p].library = lib;
+                self.shuffle_library(p);
                 for _ in 0..HAND_SIZE {
                     self.draw(p);
                 }
@@ -3894,9 +3903,11 @@ impl Game {
     }
 
     fn shuffle_library(&mut self, p: PlayerId) {
-        let mut lib = std::mem::take(&mut self.players[p].library);
-        self.rng.shuffle(&mut lib);
-        self.players[p].library = lib;
+        let rng = self
+            .library_rng
+            .as_mut()
+            .map_or(&mut self.rng, |seeds| &mut seeds[p]);
+        rng.shuffle(&mut self.players[p].library);
     }
 
     fn decide(&mut self, p: PlayerId, a: Action) {

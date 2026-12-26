@@ -41,6 +41,57 @@ def test_unsupported_or_unknown_cards_are_rejected():
         be.Game([10_000] * 40, [0] * 40, seed=1)
 
 
+def test_catalog_entries_keep_native_fdn_and_token_indices():
+    entries = be.catalog_entries()
+    fdn = be.supported()
+    assert entries[: len(fdn)] == [("FDN", name, True) for name in fdn]
+    assert all(be.index_of(name) == i for i, name in enumerate(fdn))
+
+    names = be.card_names()
+    assert len(names) > len(fdn)
+    assert entries[len(fdn) :] == [(None, name, False) for name in names[len(fdn) :]]
+    plains = [be.index_of("Plains")] * 10
+    with pytest.raises(ValueError, match="not a supported FDN card"):
+        be.Game.crossed([len(fdn), *plains[1:]], plains, 4, 0, (12, 58))
+
+
+def test_crossed_replays_shuffle_streams_across_seats():
+    plains, lions, island, think_twice = map(be.index_of, ["Plains", "Savannah Lions", "Island", "Think Twice"])
+    a = [plains] * 6 + [lions] * 4
+    b = [island] * 6 + [think_twice] * 4
+
+    def hand(game, seat):
+        return [card for _, card in game.observation(seat)["players"][seat]["hand"]]
+
+    def choose(game, kind):
+        game.step(next(i for i, action in enumerate(game.legal_actions()) if action[0] == kind))
+
+    game = be.Game.crossed(a, b, seed=4, first=0, shuffles=(12, 58))
+    swapped = be.Game.crossed(b, a, seed=4, first=1, shuffles=[58, 12])
+    opening_a = [plains, lions, plains, lions, lions, lions, plains]
+    opening_b = [island, island, island, think_twice, think_twice, island, think_twice]
+    assert (hand(game, 0), hand(game, 1)) == (opening_a, opening_b)
+    assert (hand(swapped, 1), hand(swapped, 0)) == (opening_a, opening_b)
+
+    other_seed = be.Game.crossed(a, b, 99, 1, (12, 58))
+    assert (hand(other_seed, 0), hand(other_seed, 1)) == (opening_a, opening_b)
+    assert other_seed.to_act() == 1
+    changed_a = be.Game.crossed(a, b, 4, 0, (13, 58))
+    assert hand(changed_a, 0) != opening_a and hand(changed_a, 1) == opening_b
+    changed_b = be.Game.crossed(a, b, 4, 0, (12, 59))
+    assert hand(changed_b, 0) == opening_a and hand(changed_b, 1) != opening_b
+
+    for first, replay in enumerate((game, swapped)):
+        assert replay.to_act() == first
+        choose(replay, "Mulligan")
+        assert hand(replay, first) == [plains, lions, plains, lions, plains, plains, lions]
+        choose(replay, "Keep")
+        choose(replay, "Bottom")
+        assert replay.to_act() == 1 - first
+        choose(replay, "Keep")
+        assert (replay.turn, replay.observation(first)["active"]) == (1, first)
+
+
 def test_random_games_finish_with_a_result():
     rng = random.Random(7)
     for seed in range(20):
