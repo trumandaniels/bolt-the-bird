@@ -2,8 +2,11 @@ import numpy as np
 import pytest
 import torch
 
+# isort: split
 from bolt.evaluate import pick_from_scores
-from bolt.models import DraftTransformer, PoolMLP, to_vocab
+
+# isort: split
+from bolt.models import DraftTransformer, OraclePoolMLP, PoolMLP, oracle_features, to_vocab
 
 N = 30
 
@@ -38,6 +41,51 @@ def test_models_only_score_cards_in_the_pack(cls):
         in_pack = set((p[p > 0] - 1).tolist())
         finite = set(torch.isfinite(row).nonzero().flatten().tolist())
         assert finite == in_pack
+
+
+def test_noncreature_oracle_snapshots_agree_with_or_without_null_stats():
+    land = dict(
+        name="Island",
+        cmc=0,
+        colors=[],
+        mana_cost="",
+        oracle_text="{T}: Add {U}.",
+        type_line="Basic Land — Island",
+        rarity="common",
+    )
+    sparse, explicit = oracle_features([land, dict(land, power=None, toughness=None)])
+    torch.testing.assert_close(sparse, explicit)
+
+
+def test_transfer_resets_local_ids_and_preserves_scores_on_permuted_cards():
+    torch.manual_seed(17)
+    facts = torch.randn(N, 5)
+    source = OraclePoolMLP(facts)
+    pool, pack, pn, pk = batch()
+    expected = source(pool, pack, pn, pk)
+    with torch.no_grad():
+        source.card_bias.weight[1:].fill_(50)
+    target = source.adapt(facts.flip(0))
+    flipped = [torch.where(a == 0, 0, N + 1 - a) for a in (pool, pack)]
+    actual = target.as_pool_mlp()(*flipped, pn, pk)
+    torch.testing.assert_close(actual.flip(1), expected)
+
+
+@pytest.mark.parametrize("oracle", [True, False])
+def test_history_matches_sequential_drafting_with_duplicates(oracle):
+    torch.manual_seed(9)
+    model = OraclePoolMLP(torch.randn(N, 5)) if oracle else PoolMLP(N)
+    picks = torch.randint(N, (2, 42))
+    offers = torch.stack([picks + 1, picks + 1, (picks + 1) % N + 1], dim=-1).sort().values
+    packs = torch.nn.functional.pad(offers, (0, 12))
+    logits = model.history_logits(packs, picks)
+    assert torch.isfinite(logits).sum(-1).eq(2).all()
+    for pos in (0, 13, 14, 41):
+        pn, pk = divmod(pos, 14)
+        scores = model(picks[:, :pos] + 1, packs[:, pos], torch.tensor([pn]), torch.tensor([pk]))
+        expected = scores.log_softmax(-1).gather(1, picks[:, pos, None])
+        actual = logits[:, pos].log_softmax(-1).masked_fill(packs[:, pos] != picks[:, pos, None] + 1, -torch.inf)
+        torch.testing.assert_close(actual.amax(1, keepdim=True), expected)
 
 
 def test_transformer_treats_the_pool_as_a_set():

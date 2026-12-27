@@ -29,7 +29,7 @@ from bolt.data import ROOT, split_of
 from bolt.play_arena import Catalog
 
 # isort: split
-from bolt.premier_data import freeze, read_frozen, schedule_tables
+from bolt.premier_data import draft_histories, freeze, read_frozen, schedule_tables
 
 # isort: split
 from bolt.models import DraftTransformer
@@ -46,6 +46,74 @@ def csv_gz(path, header, rows):
         writer.writerow(header)
         writer.writerows(rows)
     return path
+
+
+def test_pick_study_checks_set_and_omits_test_drafts(tmp_path):
+    keys = {split_of(str(i)): str(i) for i in range(100)}
+    header = [
+        "expansion",
+        "event_type",
+        "draft_id",
+        "draft_time",
+        "rank",
+        "pack_number",
+        "pick_number",
+        "pick",
+        "pack_card_Beta",
+        "pool_Beta",
+    ]
+    rows = [
+        ("DFT", "PremierDraft", key, "2025", "gold", i // 14, i % 14, "Beta", 14 - i % 14, i)
+        for key in keys.values()
+        for i in range(42)
+    ]
+    path = csv_gz(tmp_path / "draft.csv.gz", header, rows)
+    cards, histories, info = draft_histories(path, "DFT", len(rows))
+    assert cards == ["Beta"]
+    assert set(histories) == {"train", "val"}
+    assert info["counts"]["test"]["complete"] == 0
+    assert histories["val"][0][0, 13].tolist() == [1] + [0] * 14
+    with pytest.raises(ValueError, match="unexpected format"):
+        draft_histories(path, "FDN", len(rows))
+
+
+def test_short_boosters_keep_round_alignment_and_never_add_a_phantom_pick(tmp_path):
+    from train import _decisions, _sample
+
+    from bolt.models import PoolMLP
+
+    keys = {split_of(str(i)): str(i) for i in range(100)}
+    header = [
+        "expansion",
+        "event_type",
+        "draft_id",
+        "draft_time",
+        "rank",
+        "pack_number",
+        "pick_number",
+        "pick",
+        "pack_card_A",
+        "pack_card_B",
+        "pool_A",
+        "pool_B",
+    ]
+    rows = [
+        ("EOE", "PremierDraft", key, "2025", "gold", i // 13, i % 13, "A", 1, 12 - i % 13, i, 0)
+        for key in keys.values()
+        for i in range(39)
+    ]
+    path = csv_gz(tmp_path / "short.csv.gz", header, rows)
+    _, histories, _ = draft_histories(path, "EOE", len(rows))
+    packs, picks = _sample(histories["train"], 1, np.random.default_rng(0), offset=3)
+    assert picks[0, 12:15].tolist() == [3, -1, 3]
+    model = PoolMLP(5)
+    loss, _, free = _decisions(model, packs, picks)
+    assert free.sum() == 36
+    assert loss[0, 13::14].eq(0).all()
+    expected = model(torch.full((1, 13), 4), packs[:, 14], torch.tensor([1]), torch.tensor([0]))
+    torch.testing.assert_close(loss[0, 14], -expected.log_softmax(1)[0, 3])
+    loss.sum().backward()
+    assert model.pool_emb.weight.grad[0].eq(0).all()
 
 
 def test_raw_17lands_histories_and_first_decks(tmp_path, monkeypatch):

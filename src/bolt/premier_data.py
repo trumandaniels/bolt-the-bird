@@ -140,7 +140,17 @@ def _shard(root, split, part, batch):
 
 
 def _drafts(
-    path, root, cards, scope, limit, excluded_ids, *, layout=FOUNDATIONS, source_format=FORMAT, opening_packs=True
+    path,
+    root,
+    cards,
+    scope,
+    limit,
+    excluded_ids,
+    *,
+    layout=FOUNDATIONS,
+    source_format=FORMAT,
+    opening_packs=True,
+    on_history=None,
 ):
     pack_cols = [f"pack_card_{card}" for card in cards]
     pool_cols = [f"pool_{card}" for card in cards]
@@ -156,7 +166,7 @@ def _drafts(
     stats = {part: Counter() for part in SPLITS}
     first, last = None, None
 
-    def consume(key, meta, packs, pools):
+    def consume(key, meta, packs, pools, layout=layout):
         nonlocal first, last
         part = split_of(key)
         metrics = stats[part]
@@ -165,9 +175,17 @@ def _drafts(
         if dates:
             first = min(first or dates[0], min(dates))
             last = max(last or dates[0], max(dates))
+        if on_history is not None and part == "test":
+            return
         if part == "test" and key in excluded_ids:
             metrics["prior_exposure"] += 1
             return
+        if layout is None:
+            width = len(meta) // ROUNDS
+            if not 2 <= width <= PACK:
+                metrics["incomplete_or_invalid_offer"] += 1
+                return
+            layout = DraftFormat(width)
         rnd, pick = meta[:, 2].astype(int), meta[:, 3].astype(int)
         size = packs.sum(1)
         valid = (rnd >= 0) & (rnd < layout.rounds) & (pick >= 0) & (pick < layout.picks)
@@ -212,9 +230,12 @@ def _drafts(
         tokens = np.repeat(cols + 1, counts)
         offsets = np.searchsorted(rows, np.arange(n))
         offers[rows, np.arange(len(rows)) - offsets[rows]] = tokens
+        metrics["complete"] += 1
+        if on_history is not None:
+            on_history(part, offers, chosen, layout)
+            return
         batch = drafts[part]
         batch.append((key, offers, chosen, np.asarray(meta[order, 1], dtype="U8")))
-        metrics["complete"] += 1
         if len(batch) == SHARD:
             shards[part].append(_shard(root, part, len(shards[part]), batch))
             batch.clear()
@@ -225,6 +246,42 @@ def _drafts(
         if batch:
             shards[part].append(_shard(root, part, len(shards[part]), batch))
     return by_split, shards, stats, [first, last]
+
+
+def draft_histories(path, expansion, limit):
+    """Complete train/development drafts for pick experiments, without a game catalog."""
+    cards = [name.removeprefix("pack_card_") for name in _header(path) if name.startswith("pack_card_")]
+    rows = {"train": [], "val": []}
+
+    def collect(part, offers, picks, layout):
+        if layout.picks != PACK:
+            # Keep PoolMLP's round positions. Missing picks (-1) map to padding
+            # token 0, contributing neither a card to the pool nor a decision.
+            positions = np.arange(layout.positions)
+            aligned = positions + (positions // layout.picks) * (PACK - layout.picks)
+            padded = np.zeros((POSITIONS, PACK + 1), dtype=offers.dtype)
+            padded[aligned, : offers.shape[1]] = offers
+            chosen = np.full(POSITIONS, -1, dtype=picks.dtype)
+            chosen[aligned] = picks
+            offers, picks = padded, chosen
+        rows[part].append((offers, picks))
+
+    _, _, counts, dates = _drafts(
+        path,
+        None,
+        cards,
+        "limited-prefix",
+        limit,
+        set(),
+        layout=None,
+        source_format={**FORMAT, "expansion": expansion},
+        opening_packs=False,
+        on_history=collect,
+    )
+    if not all(rows.values()):
+        raise ValueError(f"{expansion}: need complete training and development drafts")
+    histories = {part: tuple(map(np.stack, zip(*batch, strict=True))) for part, batch in rows.items()}
+    return cards, histories, {"counts": counts, "dates": dates, "sha256": file_digest(path)}
 
 
 def _field(path, cards, catalog, scope, limit, excluded_ids):

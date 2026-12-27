@@ -6,6 +6,8 @@ Card ids are stored +1 so 0 can mean "empty slot".
 
 import hashlib
 import json
+import re
+from copy import deepcopy
 
 import torch
 from torch import nn
@@ -137,12 +139,131 @@ class PoolMLP(nn.Module):
         self.pos = nn.Embedding(N_POS, d)
         self.mlp = nn.Sequential(nn.Linear(d, 2 * d), nn.GELU(), nn.Linear(2 * d, d))
 
+    def embeddings(self):
+        return self.pool_emb.weight, self.card_emb.weight, self.card_bias.weight
+
     def forward(self, pool, pack, pack_number, pick_number):
+        pool_w, card_w, bias = self.embeddings()
         pos = pack_number.long() * 14 + pick_number.long()
-        h = self.mlp(self.pool_emb(pool.long()).sum(1) / 8 + self.pos(pos))
-        c = self.card_emb(pack.long())
-        logits = (c * h[:, None]).sum(-1) + self.card_bias(pack.long()).squeeze(-1)
+        h = self.mlp(nn.functional.embedding(pool.long(), pool_w, padding_idx=0).sum(1) / 8 + self.pos(pos))
+        c = nn.functional.embedding(pack.long(), card_w, padding_idx=0)
+        logits = (c * h[:, None]).sum(-1) + nn.functional.embedding(pack.long(), bias, padding_idx=0).squeeze(-1)
         return to_vocab(logits, pack, self.n_cards)
+
+    def history_logits(self, packs, picks):
+        """One score per distinct offer in sorted Premier histories; only earlier picks form the pool."""
+        pool_w, card_w, bias = self.embeddings()
+        previous = nn.functional.embedding(picks[:, :-1] + 1, pool_w, padding_idx=0).cumsum(1)
+        h = self.mlp(nn.functional.pad(previous, (0, 0, 1, 0)) / 8 + self.pos.weight)
+        scores = (card_w[packs] * h.unsqueeze(2)).sum(-1) + bias[packs].squeeze(-1)
+        mask = packs == 0
+        mask[:, :, 1:] |= packs[:, :, 1:] == packs[:, :, :-1]
+        return scores.masked_fill(mask, -torch.inf)
+
+
+def oracle_features(cards):
+    """Set-independent public card facts. No names, set IDs, pick or game statistics."""
+    rows = []
+    for card in cards:
+        cost = card["mana_cost"] or ""
+        colors = card["colors"] or []
+        text = (card["oracle_text"] or "").lower().replace(card["name"].lower(), "~")
+        types = card["type_line"].split(" — ")[0].split()
+        # Noncreatures have either absent or null combat stats across Oracle snapshots.
+        stats = [str(card.get(k)) for k in ("power", "toughness")]
+        rows.append(
+            [
+                1,
+                card["cmc"] / 5,
+                len(colors) / 2,
+                len(text) / 200,
+                *(float(x) / 5 if x.isdecimal() else 0 for x in stats),
+                *(2 * (c in colors) for c in "WUBRG"),
+                *(cost.count(c) for c in "WUBRG"),
+                *(f"{{{c}}}" in text for c in "WUBRG"),
+                *(card["rarity"] == r for r in ("common", "uncommon", "rare", "mythic")),
+                *(
+                    t in types
+                    for t in (
+                        "Land",
+                        "Basic",
+                        "Creature",
+                        "Artifact",
+                        "Enchantment",
+                        "Instant",
+                        "Sorcery",
+                        "Planeswalker",
+                        "Legendary",
+                    )
+                ),
+                *(
+                    word in text
+                    for word in (
+                        "flying",
+                        "haste",
+                        "trample",
+                        "lifelink",
+                        "vigilance",
+                        "deathtouch",
+                        "first strike",
+                        "menace",
+                        "destroy",
+                        "exile",
+                        "target creature",
+                        "damage",
+                        "draw",
+                        "counter",
+                        "token",
+                        "graveyard",
+                        "enters",
+                        "discard",
+                        "search",
+                        "add ",
+                        "any color",
+                        "sacrifice",
+                        "return",
+                        "equip",
+                        "tap ",
+                    )
+                ),
+                bool(re.search(r"[+-]\d+/[+-]\d+", text)),
+            ]
+        )
+    return torch.tensor(rows, dtype=torch.float32)
+
+
+class OraclePoolMLP(PoolMLP):
+    """Share projections across sets; learn a separate residual for each local card ID."""
+
+    def __init__(self, features, d=32):
+        super().__init__(len(features), d)
+        self.register_buffer("features", features)
+        self.projection = nn.Linear(features.shape[1], 2 * d + 1, bias=False)
+        for embedding in (self.pool_emb, self.card_emb, self.card_bias):
+            nn.init.zeros_(embedding.weight)
+
+    def adapt(self, features):
+        target = OraclePoolMLP(features, self.pos.embedding_dim)
+        target.projection = deepcopy(self.projection)
+        target.pos = deepcopy(self.pos)
+        target.mlp = deepcopy(self.mlp)
+        return target
+
+    def embeddings(self):
+        d = self.pos.embedding_dim
+        shared = self.projection(self.features).split((d, d, 1), dim=1)
+        local = (self.pool_emb, self.card_emb, self.card_bias)
+        return tuple(e.weight + nn.functional.pad(s, (0, 0, 1, 0)) for e, s in zip(local, shared, strict=True))
+
+    @torch.no_grad()
+    def as_pool_mlp(self):
+        """Fold the projections into ordinary PoolMLP weights for simulation."""
+        out = PoolMLP(self.n_cards, self.pos.embedding_dim)
+        out.pos.load_state_dict(self.pos.state_dict())
+        out.mlp.load_state_dict(self.mlp.state_dict())
+        for emb, weights in zip((out.pool_emb, out.card_emb, out.card_bias), self.embeddings(), strict=True):
+            emb.weight.copy_(weights)
+        return out
 
 
 class TransferCards(nn.Module):
