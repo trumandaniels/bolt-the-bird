@@ -80,6 +80,7 @@ def test_pick_study_checks_set_and_omits_test_drafts(tmp_path):
 def test_short_boosters_keep_round_alignment_and_never_add_a_phantom_pick(tmp_path):
     from train import _decisions, _sample
 
+    # isort: split
     from bolt.models import PoolMLP
 
     keys = {split_of(str(i)): str(i) for i in range(100)}
