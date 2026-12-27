@@ -178,10 +178,17 @@ fn mass_reanimation() {
     let mut g = table();
     let c = hand(&mut g, 0, "Rise of the Dark Realms");
     let mine = g.add_card(0, id("Savannah Lions"), Zone::Graveyard);
-    let theirs = g.add_card(1, id("Serra Angel"), Zone::Graveyard);
+    let theirs = g.add_card(1, id("Helpful Hunter"), Zone::Graveyard);
+    put(&mut g, 0, "Authority of the Consuls");
     begin(&mut g);
+    let libraries = g.players.each_ref().map(|p| p.library.len());
     play(&mut g, c, false, &[], &[]);
     assert_eq!(g.obj(theirs).zone, Zone::Battlefield);
+    assert!(!g.obj(theirs).tapped, "the Hunter entered under our control");
+    assert_eq!(
+        g.players.each_ref().map(|p| p.library.len()),
+        [libraries[0] - 1, libraries[1]]
+    );
     assert_eq!(
         (g.obj(mine).controller, g.obj(theirs).controller),
         (0, 0),

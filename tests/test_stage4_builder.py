@@ -13,16 +13,20 @@ from train_premier import frozen_builder
 from bolt import builder_eval
 
 # isort: split
-from bolt.builder_checkpoint import load, save
 from bolt.builder_data import freeze_builder, read_builder
-from bolt.cards import BASIC_OF, CardInfo
 from bolt.data import split_of
 from bolt.deck_builder import DeckBuilder, legal_deck
 from bolt.deck_strength import DeckStrength, OutcomeData, prediction_metrics, write_outcomes
 from bolt.judge import DeckJudge
 from bolt.play_arena import Catalog, fingerprint
-from bolt.premier import deck_ids
+
+# isort: split
 from bolt.premier_data import file_digest, freeze, read_frozen
+
+# isort: split
+from bolt.builder_checkpoint import load, save
+from bolt.cards import BASIC_OF, CardInfo
+from bolt.premier import deck_ids
 
 
 @pytest.fixture
@@ -40,6 +44,135 @@ def card_info():
 
 def _catalog(cards):
     return Catalog(tuple(cards.names), frozenset(name for name in cards.names if name != "Unsupported"))
+
+
+def test_catalog_checkpoint_is_standalone_and_task_updates_do_not_leak(tmp_path, card_info):
+    from bolt import models, premier
+
+    cards = card_info
+    catalog = _catalog(cards)
+    torch.manual_seed(3)
+    printed = torch.rand((cards.n, 5))
+    exposures = torch.arange(1, cards.n + 1)
+    train_labels = torch.stack((torch.stack((exposures, exposures // 2)), torch.stack((exposures, exposures // 3))))
+    a, b = models.fit_card_vectors(printed, train_labels, shared=True, steps=8, seed=47)
+    separate_a, separate_b = models.fit_card_vectors(printed, train_labels, shared=False, steps=8, seed=47)
+    assert torch.equal(a, b) and not torch.equal(separate_a, separate_b)
+    digest = models.encoding_digest(a, models.catalog_digest(cards.names)).hex()
+    bundle = {"version": 1, "names": cards.names, "vectors": a, "digest": digest}
+    builder = DeckBuilder(cards, d=8, layers=1, heads=2).eval()
+    actor = models.DraftTransformer(cards.n).eval()
+    models.use_card_vectors(builder, bundle, cards.names, padded=False)
+    models.use_card_vectors(actor, bundle, cards.names, padded=True)
+    actor.configure_history("prefix", 8)
+    root = tmp_path / "drafter.pt"
+    torch.save(actor.state_dict(), root)
+    actor, actor_info = premier.load_draft_weights(root, cards.n, names=cards.names)
+    build_path = tmp_path / "builder.pt"
+    save(build_path, builder, "builder", cards, catalog, provenance={})
+    builder, builder_info = load(build_path, "builder", cards, catalog)
+    assert actor_info["config"]["encoder"] == builder_info["encoder"] == digest
+    inputs = (torch.zeros((1, 42), dtype=torch.long), torch.tensor([[1, 2, 3]]), torch.tensor([0]), torch.tensor([0]))
+    pools = np.zeros((1, cards.n), np.uint8)
+    pools[0, :3] = (8, 6, 4)
+    decks = builder.build(pools)
+    assert legal_deck(decks[0], pools[0], cards)
+    with torch.no_grad():
+        scores = actor(*inputs, memory=torch.zeros((1, 8))).clone()
+    actor_opt = torch.optim.SGD(actor.parameters(), lr=0.05)
+    actor(*inputs, memory=torch.zeros((1, 8))).log_softmax(-1)[0, 1].neg().backward()
+    actor_opt.step()
+    np.testing.assert_array_equal(builder.build(pools), decks)
+    with torch.no_grad():
+        updated = actor(*inputs, memory=torch.zeros((1, 8))).clone()
+    assert not torch.equal(updated, scores)
+    before = builder.keep.weight.detach().clone()
+    builder_opt = torch.optim.SGD(builder.parameters(), lr=0.05)
+    builder.loss(pools, decks).backward()
+    builder_opt.step()
+    assert not torch.equal(builder.keep.weight, before)
+    with torch.no_grad():
+        torch.testing.assert_close(actor(*inputs, memory=torch.zeros((1, 8))), updated, rtol=0, atol=0)
+    torch.testing.assert_close(actor.card.weight[1:], builder.card.weight, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="catalog mismatch"):
+        premier.load_draft_weights(root, cards.n, names=list(reversed(cards.names)))
+    state = torch.load(root, weights_only=True)
+    state["card.weight"][1, 0] += 1
+    torch.save(state, root)
+    with pytest.raises(ValueError, match="digest or catalog mismatch"):
+        premier.load_draft_weights(root, cards.n, names=cards.names)
+
+
+def test_printed_schema_does_not_use_rules_prose_or_catalog_order(card_info):
+    from bolt import cards
+
+    oracle = [
+        {
+            "name": row["name"],
+            "mana_cost": "{2/U}{X}",
+            "type_line": "Creature — Cow",
+            "cmc": 2,
+            "rarity": "rare",
+            "oracle_text": "Original",
+            "power": "0",
+            "toughness": "*",
+            "keywords": ["Flying", "Ward"],
+        }
+        for row in card_info.info
+    ]
+    first = cards.printed_features(card_info, oracle)
+    for row in oracle:
+        row["oracle_text"] = "Different words. Same printed structured fields."
+    second = cards.printed_features(card_info, oracle[::-1])
+    np.testing.assert_array_equal(first, second)
+    oracle[0]["mana_cost"] = "{U}{U}"
+    assert not np.array_equal(cards.printed_features(card_info, oracle)[0], first[0])
+
+
+def test_encoder_fitting_uses_only_the_frozen_training_split(tmp_path, card_info, monkeypatch):
+    from train import premier_encoder
+
+    # isort: split
+    from bolt import builder_data, cards, play_arena, premier_data
+
+    oracle = tmp_path / "printed.json"
+    oracle.write_text(
+        json.dumps(
+            [{"name": row["name"], "cmc": 2, "type_line": "Sorcery", "rarity": "rare"} for row in card_info.info]
+        )
+    )
+
+    def histories(split, batch, *, limit):
+        assert split == "train"
+        yield ["key"], np.array([[[1, 1, 2], [1, 2, 0]]]), np.array([[0, 1]])
+
+    def batches(split, batch, *, limit):
+        assert split == "train"
+        pools = np.ones((1, card_info.n), dtype=np.uint8)
+        yield pools, pools // 2
+
+    monkeypatch.setattr(cards, "CardInfo", lambda: card_info)
+    monkeypatch.setattr(play_arena.Catalog, "engine", lambda: _catalog(card_info))
+    monkeypatch.setattr(
+        premier_data,
+        "read_frozen",
+        lambda *_, **__: SimpleNamespace(manifest={"id": "frozen", "cards": card_info.names}, histories=histories),
+    )
+    monkeypatch.setattr(
+        builder_data,
+        "read_builder",
+        lambda *_: SimpleNamespace(manifest={"id": "builds", "premier": "frozen"}, batches=batches),
+    )
+    args = SimpleNamespace(
+        premier="draft", builder_data="build", fixture=True, draft_limit=1, draft_batch=1, oracle=oracle,
+        out=tmp_path / "out", encoder_layout="shared", budget_seconds=20, encoder_steps=3, seed=8, threads=1,
+    )  # fmt: skip
+    premier_encoder(args)
+    report = json.loads((args.out / "report.json").read_text())
+    assert report["artifacts"]["drafter"] == report["artifacts"]["builder"]
+    assert report["provenance"]["premier"] == "frozen"
+    artifact = torch.load(args.out / "drafter.pt", weights_only=True)
+    assert artifact["vectors"].shape == (card_info.n, 64) and artifact["names"] == card_info.names
 
 
 def _keys(split, n):
@@ -346,6 +479,8 @@ def test_frozen_builder_requires_matching_robust_reports_and_replays_pools(tmp_p
         "builder": builder_id,
         "strength": None,
         "game": smart,
+        "seed": 42,
+        "refinement_steps": 1,
         "code": builder_eval.builder_code_identity(),
     }
     score = {"development_gain_supported": True, "gain_bounds": [0.05, 0.05], "engine_errors": 0}

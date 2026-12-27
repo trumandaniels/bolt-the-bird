@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 import torch
 
-from bolt.models import to_vocab
+from bolt.models import DraftTransformer, to_vocab
 from bolt.practice import PracticeDraft
+from bolt.rl import draft_sequence
 
 N_CARDS = 40
 
@@ -105,6 +106,35 @@ def test_bolt_in_your_seat_redrafts_from_the_same_opening_packs():
     assert bolt.packs_by_round[0].tolist() == d.packs_by_round[0].tolist()
     assert bolt.done and len(bolt.pools()[0]) == 42
     assert all(e["took"] == e["coach_top"] for e in bolt.log), "Bolt takes its own top pick"
+
+
+def test_redraft_prefers_a_distinct_card_before_splitting_probabilities():
+    opening = np.tile([1] * 13 + [2, 0], (8, 1))
+    d = PracticeDraft(opening, bots=LowestFirst(), coach=LowestFirst(), n_cards=N_CARDS, seed=5)
+    assert np.argmax(d.coach()) == 13  # the less likely card has only one slot
+    d.pick(None)
+    assert d.log[0]["took"] == d.log[0]["coach_top"] == 0
+
+
+def test_history_coach_replays_human_deviations_against_ordered_inference():
+    torch.manual_seed(10)
+    coach = DraftTransformer(N_CARDS, d=8, layers=1, heads=2).eval()
+    coach.configure_history("prefix", width=8)
+    draft = PracticeDraft(packs(), LowestFirst(), coach, N_CARDS, 11)
+    offers, actions, probabilities = [], [], []
+    while not draft.done:
+        pack = draft.human_pack()
+        offers.append([c + 1 for c in pack] + [0] * (15 - len(pack)))
+        score = torch.zeros(N_CARDS)
+        score.scatter_add_(0, torch.tensor(pack), torch.tensor(draft.coach()))
+        probabilities.append(score)
+        draft.pick(len(pack) - 1)
+        actions.append(pack[-1])
+    with torch.no_grad():
+        logits, _, _ = draft_sequence(coach, torch.tensor([offers]), torch.tensor([actions]))
+    torch.testing.assert_close(logits[0].softmax(-1), torch.stack(probabilities), atol=1e-6, rtol=1e-5)
+    replay = draft.redraft_with_coach()
+    assert all(row["took"] == row["coach_top"] for row in replay.log)
 
 
 # ---------------------------------------------------------------- decks and grades

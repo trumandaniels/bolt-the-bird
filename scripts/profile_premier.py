@@ -15,10 +15,13 @@ from time import monotonic
 # Spawned game workers re-run this file's top level, so PyTorch loads inside the functions
 # that use it. Engine-only workers then stay small enough that four fit the memory guard.
 from eval_premier import add_pilot, add_weights, draft_identity, load_released, pilot_runner, runtime
-from train_premier import INPUTS, add_update_args, collect_update, evaluate_models
+from train_premier import add_update_args, collect_update, evaluate_models
 
+# isort: split
 from bolt.cards import CardInfo
 from bolt.play_arena import Catalog, fingerprint
+
+# isort: split
 from bolt.premier import (
     SERVICE,
     Cache,
@@ -29,7 +32,12 @@ from bolt.premier import (
     draft_pools,
     load_draft_weights,
 )
+
+# isort: split
 from bolt.premier_data import file_digest, read_frozen
+
+# isort: split
+from bolt.sim import DRAFT_INPUTS
 
 
 def resources():
@@ -300,7 +308,7 @@ def main():
         with torch.no_grad():
             logp = torch.cat(
                 [
-                    model(*tuple(log[key][idx] for key in INPUTS))
+                    model(*(log[key][idx] for key in DRAFT_INPUTS))
                     .log_softmax(1)
                     .gather(1, actions[idx, None])
                     .squeeze(1)

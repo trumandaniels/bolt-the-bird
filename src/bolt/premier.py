@@ -339,8 +339,11 @@ def variance_components(wins, *, draft_seconds, game_seconds, draws=2000, seed=0
     }
 
 
-def draft_pools(frozen, split, tables, model, neighbors, *, greedy, trace_all=False, compact=False, skip_forced=False):
-    from .sim import run_tables
+def draft_pools(
+    frozen, split, tables, model, neighbors, *, greedy, trace_all=False, compact=False, skip_forced=False,
+    forced_prefix=None,
+):  # fmt: skip
+    from .sim import FOUNDATIONS, run_tables
 
     return run_tables(
         None,
@@ -351,10 +354,12 @@ def draft_pools(frozen, split, tables, model, neighbors, *, greedy, trace_all=Fa
         None,
         seat0_greedy=greedy,
         opening=frozen.packs(split)[np.asarray([table["packs"] for table in tables])],
-        table_seeds=[table["seed"] for table in tables],
+        table_seeds=[table.get("draft_seed", table["seed"]) for table in tables],
         trace_all=trace_all,
         compact=compact,
         skip_forced=skip_forced,
+        forced_prefix=forced_prefix,
+        layout=getattr(frozen, "layout", FOUNDATIONS),
     )
 
 
@@ -373,13 +378,13 @@ def deck_ids(counts):
     return tuple(np.repeat(np.arange(len(counts)), counts).tolist())
 
 
-def load_draft_weights(path, n, *, expected=None, judge=False):
+def load_draft_weights(path, n, *, expected=None, judge=False, names=None):
     import hashlib
 
     import torch
 
     from .judge import DeckJudge
-    from .models import DraftTransformer
+    from .models import CachedCards, DraftTransformer
 
     cls = DeckJudge if judge else DraftTransformer
     with path.open("rb") as f:
@@ -388,8 +393,16 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
             raise ValueError(f"checkpoint digest mismatch: {path}")
         f.seek(0)
         state = torch.load(f, map_location="cpu", weights_only=True)
-    model = cls(n).eval()
+    model = cls(n)
+    if not judge and "card.frozen_digest" in state:
+        model.card = CachedCards.restore(state, model.card.embedding_dim, n, padded=True, names=names)
+    if not judge and "history_is_prefix" in state:
+        width = state["history.weight_hh_l0"].shape[1]
+        model.configure_history("prefix" if state["history_is_prefix"] else "state", width)
+    if not judge and "residual.weight" in state:
+        model.configure_updates("residual")
     model.load_state_dict(state)
+    model.eval()
     config = {"n_cards": n, "architecture": cls.__name__}
     if not judge:
         layer = model.encoder.layers[0]
@@ -398,5 +411,9 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
             layers=len(model.encoder.layers),
             heads=layer.self_attn.num_heads,
             dropout=layer.dropout.p,
+            residual=model.residual is not None,
+            history=model.history_mode,
         )
+        if "card.frozen_digest" in state:
+            config["encoder"] = bytes(model.card.frozen_digest.tolist()).hex()
     return model, {"file": path.name, "sha256": digest, "config": config}

@@ -16,19 +16,26 @@ from train_premier import (
     budget_action,
     changed_keys,
     checkpoint_dir_for,
-    learn,
+    clear_decline,
     save_checkpoint,
     training_rewards,
 )
 
 # isort: split
+from bolt import rl
+
+# isort: split
 from bolt.data import ROOT, split_of
 from bolt.play_arena import Catalog
-from bolt.premier import Cache, EngineGameError, paired_legs, play_legs, score
+
+# isort: split
+from bolt.premier_data import draft_histories, freeze, read_frozen, schedule_tables
 
 # isort: split
 from bolt.models import DraftTransformer
-from bolt.premier_data import draft_histories, freeze, read_frozen, schedule_tables
+
+# isort: split
+from bolt.premier import Cache, EngineGameError, paired_legs, play_legs, score
 
 CARDS = ("Alpha, the First", "Beta")
 
@@ -203,6 +210,81 @@ def test_raw_17lands_histories_and_first_decks(tmp_path, monkeypatch):
         fh.write(b"changed")
     with pytest.raises(ValueError, match="changed Premier array"):
         read_frozen(out, cat)
+
+
+def test_cross_set_transfer_freezes_formats_and_reports_unseen_choices(tmp_path):
+    from train import transfer_experiment
+
+    # isort: split
+    from bolt import premier_data, sim
+
+    keys = {s: [str(i) for i in range(100) if split_of(str(i)) == s][:2] for s in ("train", "val", "test")}
+    outputs = {}
+    for code, width in (("FDN", 14), ("TDM", 15), ("EOE", 13)):
+        cs = ("Reprint", f"{code} native")
+        header = ["draft_id", "draft_time", "rank", "pack_number", "pick_number", "pick", "expansion", "event_type",
+                  *(f"pack_card_{name}" for name in cs), *(f"pool_{name}" for name in cs)]  # fmt: skip
+        rows = [
+            (
+                key,
+                "2024-12-01",
+                "mythic",
+                r,
+                p,
+                cs[0],
+                code,
+                "PremierDraft",
+                width - p - ((p + j + 1) % 2 if p < width - 1 else 0),
+                (p + j + 1) % 2 if p < width - 1 else 0,
+                r * width + p,
+                0,
+            )
+            for part in keys.values()
+            for j, key in enumerate(part)
+            for r in range(3)
+            for p in range(width)
+        ]
+        source = csv_gz(tmp_path / f"{code}.csv.gz", header, rows)
+        oracle = tmp_path / f"{code}.json"
+        oracle.write_text(
+            json.dumps(
+                [{"name": name, "cmc": 1 + i, "type_line": "Sorcery", "rarity": "rare"} for i, name in enumerate(cs)]
+            )
+        )
+        outputs[code] = tmp_path / code
+        result = premier_data.freeze_transfer(outputs[code], source, oracle, code, sim.DraftFormat(width))
+        assert result["counts"]["train"]["complete"] == 2
+        assert result["layout"]["picks"] == width
+    target = premier_data.read_transfer(outputs["EOE"], splits=("val",))
+    with pytest.raises(ValueError, match="only opens"):
+        next(target.histories("test", 1))
+    args = SimpleNamespace(
+        transfer_sources=[outputs["FDN"], outputs["TDM"]], transfer_target=outputs["EOE"],
+        transfer_retention=None, transfer_features="printed", budget_seconds=30, draft_batch=1, threads=1,
+        seed=3, lr=0.001, transfer_picks=12, dev_limit=2, adapt_drafts=[1, 2], transfer_correction=True,
+        out=tmp_path / "report.json", checkpoint=tmp_path / "zero-shot.pt",
+    )  # fmt: skip
+    transfer_experiment(args)
+    report = json.loads(args.out.read_text())
+    assert report["status"] == "complete" and report["identity"]["outcome"] == "pick prediction only"
+    assert [item["picks"] for item in report["training"]] == [6, 6]
+    assert report["zero_shot"]["all"]["picks"] == report["zero_shot"]["reprints"]["picks"] == 36
+    assert report["zero_shot"]["unseen"]["picks"] == 0
+    assert [item["drafts"] for item in report["adaptation"]] == [1, 2]
+    before = torch.load(args.checkpoint, weights_only=True)
+    after = torch.load(tmp_path / "zero-shot-adapted.pt", weights_only=True)
+    assert not before["weights"]["card.identities.weight"].any()
+    assert after["weights"]["card.identities.weight"].any()
+    torch.testing.assert_close(before["weights"]["card.projection.weight"], after["weights"]["card.projection.weight"])
+    # Exclude target labels from a zero-shot run even if its training archive has become invalid.
+    part = target.manifest["arrays"]["train"]["history"][0]["file"]
+    (target.path / part).write_bytes(b"changed target labels")
+    args.adapt_drafts = []
+    args.out, args.checkpoint = tmp_path / "zero-shot.json", tmp_path / "repeat.pt"
+    transfer_experiment(args)
+    assert json.loads(args.out.read_text())["zero_shot"] == report["zero_shot"]
+    with pytest.raises(ValueError, match="changed transfer history"):
+        premier_data.read_transfer(outputs["EOE"])
 
 
 def test_table_schedule_is_independent_of_batch_and_order():
@@ -456,16 +538,16 @@ def test_ppo_credits_the_better_drafts_picks_and_resumes(tmp_path):
     inputs = [log[key] for key in ("pool", "pack", "pack_number", "pick_number")]
     before = net(*inputs).softmax(1)[0, 0].item()
     rewards = np.array([0.75, 0.25])
-    learn(net, ref, opt, log, rewards, args, seed=7)
+    rl.learn_draft(net, ref, opt, log, rewards, args, seed=7)
     assert net(*inputs).softmax(1)[0, 0].item() > before
     ckpt = tmp_path / "state.pt"
     save_checkpoint(ckpt, {"model": net.state_dict(), "optimizer": opt.state_dict()})
-    learn(net, ref, opt, log, rewards, args, seed=8)
+    rl.learn_draft(net, ref, opt, log, rewards, args, seed=8)
     uninterrupted = net(*inputs).detach()
     state = torch.load(ckpt, weights_only=True)
     net.load_state_dict(state["model"])
     opt.load_state_dict(state["optimizer"])
-    learn(net, ref, opt, log, rewards, args, seed=8)
+    rl.learn_draft(net, ref, opt, log, rewards, args, seed=8)
     torch.testing.assert_close(net(*inputs), uninterrupted, rtol=0, atol=0)
 
 
@@ -533,7 +615,7 @@ def test_sampled_log_probabilities_and_cached_anchors_match_the_rescoring_ppo_up
     # With the sampling scores recorded during collection, and without them.
     for sample in ({**log, "logits": padded(ref, log, rows).clone()}, log):
         actual = copy.deepcopy(ref)
-        learn(actual, ref, torch.optim.SGD(actual.parameters(), lr=0.1), sample, reward, args, seed=9)
+        rl.learn_draft(actual, ref, torch.optim.SGD(actual.parameters(), lr=0.1), sample, reward, args, seed=9)
         torch.testing.assert_close(padded(actual, log, rows), padded(expected, log, rows), atol=1e-5, rtol=1e-4)
 
 
@@ -545,21 +627,292 @@ def test_all_forced_adam_update_keeps_momentum_and_resumes(tmp_path):
     log = decision_log(6)
     args = SimpleNamespace(epochs=1, minibatch=21, clip=0.2, kl=0.05, learner_layout="packed", skip_forced=False)
     reward = np.array([0.9, 0.2])
-    learn(policy, ref, opt, log, reward, args, seed=15)  # establish nonzero moments
+    rl.learn_draft(policy, ref, opt, log, reward, args, seed=15)  # establish nonzero moments
     ckpt = tmp_path / "momentum.pt"
     save_checkpoint(ckpt, {"model": policy.state_dict(), "optimizer": opt.state_dict()})
     pack = log["pack"]
     forced = {**log, "pack": (pack != 0).to(pack.dtype) * (log["action"][:, None] + 1)}
-    learn(policy, ref, opt, forced, reward, args, seed=16)
+    rl.learn_draft(policy, ref, opt, forced, reward, args, seed=16)
     resumed = copy.deepcopy(ref)
     resumed_opt = torch.optim.Adam(resumed.parameters(), lr=1e-3)
     state = torch.load(ckpt, weights_only=True)
     resumed.load_state_dict(state["model"])
     resumed_opt.load_state_dict(state["optimizer"])
     args.skip_forced = True
-    learn(resumed, ref, resumed_opt, forced, reward, args, seed=16)
+    rl.learn_draft(resumed, ref, resumed_opt, forced, reward, args, seed=16)
     torch.testing.assert_close(resumed.state_dict(), policy.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(resumed_opt.state_dict()["state"], opt.state_dict()["state"], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ("late", "table"))
+def test_branch_batch_zero_difference_never_pays_for_identical_decks(cards, mode):
+    from bolt import sim
+
+    torch.manual_seed(7)
+    model = DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    model.configure_history("prefix", width=4)
+    sources = np.tile(np.r_[np.arange(1, 15), 0], (24, 1))
+    opener = np.arange(24).reshape(3, 8)
+    pools, log = sim.run_tables(
+        None, 1, model, model, "cpu", None, seat0_greedy=True, opening=sources[opener][None], table_seeds=[11]
+    )
+    offers = log["pack"].reshape(1, 42, -1).numpy()
+    picks = (pools[:, 0] - 1).numpy()
+
+    def histories(split, batch, *, rng, limit):
+        assert split == "train"
+        yield ["source"], offers, picks
+
+    def training(seed, ids, deals):
+        return [
+            {"id": name, "seed": 11, "deals": ["test"], "sources": [name], "packs": opener.tolist()} for name in ids
+        ]
+
+    def identical_builds(picks, tables):
+        return np.tile([40, *([0] * (cards.n - 1))], (len(tables), 1))
+
+    def no_games(jobs):
+        pytest.fail("identical branch decks must not play")
+
+    frozen = SimpleNamespace(histories=histories, training_tables=training, packs=lambda split: sources)
+    args = SimpleNamespace(
+        seed=1, branch_mode=mode, branch_scan=2, train_games=1, branch_prefixes=2, branch_worlds=2, branch_weight=1
+    )
+    report = trainer.branch_update(
+        frozen, 1, model, model, cards, None, identical_builds, no_games, {}, None, None, args
+    )
+    assert report["played_attempts"] == 0
+    assert {r["kind"] for r in report["pairs"]} == {"close", "random"}
+    assert all(row["gain_bounds"] == [0, 0] and row["identical_decks"] == 2 for row in report["pairs"])
+
+
+@pytest.mark.parametrize("mode", ("audit", "train"))
+def test_sampled_reward_keeps_ppo_audits_fully_played_and_refuses_caps(mode):
+    from bolt import deck_strength
+
+    torch.manual_seed(7)
+    actor = DraftTransformer(2, d=8, layers=1, heads=2).eval()
+    scorer = deck_strength.DeckStrength(2, ["fixture"]).eval()
+    tables = [{"id": str(i), "seed": i, "sources": [str(i)], "deals": ["deck"]} for i in range(4)]
+    field = {"deck": (0,) * 40}
+    legs = [leg for t in tables for leg in paired_legs(t, (1,) * 40, field, both_starts=False)]
+    log = {"pack": torch.tensor([[1, 2]] * 8), "action": torch.tensor([0, 1, 0, 0, 1, 1, 1, 0])}
+
+    def decisive(jobs):
+        return [{"result": f"p{first}"} for _, _, _, first, _ in jobs]
+
+    settings = scorer, 0, mode
+    stats = {}
+    kept, rewards, _, report = trainer.sampled_training_returns(tables, legs, actor, log, decisive, settings, 0, stats)
+    assert kept == [0, 1, 2, 3] and len(rewards) == 4 and report["probability"] == 0.5
+    if mode == "audit":
+        assert stats["played_attempts"] == 4
+        assert report["played_mean"] == rewards.mean() and np.isfinite(report["gradient_squared_error"])
+    else:
+        assert stats["played_attempts"] == 2
+        kept, _, _, report = trainer.sampled_training_returns(
+            tables, legs, actor, log, lambda jobs: [{"result": "turn_cap"} for _ in jobs], settings, 0, {}
+        )
+        assert not kept and report["incomplete"]
+
+
+def test_factorial_premier_distinguishes_pair_improvement_from_single_components():
+    tables = [{"id": name, "seed": i, "sources": [name], "deals": ["deck"]} for i, name in enumerate("abcd")]
+    field = {"deck": (0,) * 40}
+
+    def play(jobs):
+        return [
+            {"result": f"p{first}" if max(a if first == 0 else b) > 0 else f"p{1 - first}"}
+            for a, b, _, first, _ in jobs
+        ]
+
+    def arm(card):
+        return [leg for table in tables for leg in paired_legs(table, (card,) * 40, field)]
+
+    old, new = arm(0), arm(1)
+    rows = play_legs(old + old + old + new, play, identity="fixture")
+    n = len(old)
+    effects = trainer.factorial_effects(
+        {k: rows[i * n : (i + 1) * n] for i, k in enumerate(("old", "builder", "drafter", "both"))},
+        tables,
+    )
+    assert effects["both"]["gain"] == 0.5 and effects["both"]["development_gain_supported"]
+    assert effects["builder"]["gain"] == effects["drafter"]["gain"] == 0
+    assert effects["interaction"]["gain_bounds"] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("schedule", ("alternating", "joint"))
+def test_pair_schedule_uses_appropriate_reward_builder_and_retains_rollback(tmp_path, monkeypatch, cards, schedule):
+    from bolt import deck_builder
+
+    catalog = Catalog(tuple(cards.names), frozenset(cards.names))
+    actor = torch.nn.Linear(1, 1)
+    builds = deck_builder.DeckBuilder(cards, d=8, layers=1, heads=2)
+    original = builds.keep.weight.detach().clone()
+    builder = trainer.PairBuilder(builds, cards, None, np.ones(cards.n, dtype=bool), None, 1, 0)
+    calls = []
+
+    def tables(seed, ids, deals):
+        return [{"id": key} for key in ids]
+
+    frozen = SimpleNamespace(
+        manifest={"id": "fixture", "scope": "fixture"}, training_tables=tables, development_tables=tables
+    )
+    args = SimpleNamespace(
+        out=tmp_path / "report.json",
+        cache=tmp_path / "cache.sqlite",
+        seed=13,
+        budget_seconds=60,
+        pair_schedule=schedule,
+        iters=1,
+        pair_dev_tables=2,
+        pair_dev_deals=1,
+        tables=2,
+        train_games=2,
+        builder_lr=0.01,
+    )
+    pool = torch.ones((2, 8, 42), dtype=torch.long)
+    monkeypatch.setattr(trainer, "draft_pools", lambda *a, **k: (pool, None))
+
+    def prefs(_, batch, *a):
+        calls.append(batch[0]["id"])
+        return {"n": len(batch)}
+
+    def fit(build, _, data, __):
+        with torch.no_grad():
+            build.model.keep.weight.add_(1)
+        return data
+
+    def update(*a, builder, tables, after_collection, **k):
+        calls.append(tables[0]["id"])
+        if schedule == "joint":
+            torch.testing.assert_close(builder.model.keep.weight, original)
+            after_collection(pool, tables, builder(pool, tables), None)
+            torch.testing.assert_close(builder.model.keep.weight, original)
+        else:
+            assert after_collection is None
+            torch.testing.assert_close(builder.model.keep.weight, original + 1)
+        return {"trained_tables": 2}
+
+    def evaluate(_, batch, old, new, *a):
+        calls.append(batch[0]["id"])
+        return {key: {"development_gain_supported": old is new} for key in ("both", "builder", "drafter")}, {}
+
+    monkeypatch.setattr(trainer, "builder_preferences", prefs)
+    monkeypatch.setattr(trainer, "fit_builder_preferences", fit)
+    monkeypatch.setattr(trainer, "collect_update", update)
+    monkeypatch.setattr(trainer, "evaluate_pair", evaluate)
+    checkpoint_dir = tmp_path / "weights"
+    trainer.pair_experiment(
+        args, trainer.monotonic(), SimpleNamespace(peak_mib=0), {}, checkpoint_dir, frozen, actor,
+        None, None, None, cards, catalog, None, {}, builder, None, None,
+    )  # fmt: skip
+    report = json.loads(args.out.read_text())
+    assert report["status"] == "development_gate" and not report["rounds"][0]["accepted"]
+    assert Path(report["last_validated_pair"]["builder"]["file"]) == checkpoint_dir / "initial" / "builder.pt"
+    if schedule == "joint":
+        assert calls == ["pair-actor-1-0", "pair-actor-1-0", "pair-1-factorial-0"]
+    else:
+        assert calls == ["pair-builder-1-0", "pair-1-builder-0", "pair-actor-1-0", "pair-1-factorial-0"]
+
+
+def test_clear_decline_uses_paired_conservative_bounds():
+    groups = [["a"], ["b"]]
+    best = {"a": (0.2, 0.2), "b": (0.4, 0.4)}
+    assert clear_decline({"a": (0.1, 0.1), "b": (0.3, 0.3)}, best, groups)
+    assert not clear_decline({"a": (0.1, 0.3), "b": (0.3, 0.3)}, best, groups)
+
+
+def test_draft_gae_does_not_mix_interleaved_tables():
+    table = torch.tensor([0, 1, 1, 0, 1, 0])
+    step = torch.tensor([0, 0, 1, 1, 2, 2])
+    value = torch.tensor([0.4, 0.3, 0.5, 0.6, 0.7, 0.8], requires_grad=True)
+    returns = torch.tensor([1.0, 0.0])
+    mc = rl.terminal_advantages(table, step, value, returns)
+    torch.testing.assert_close(mc, returns[table] - value)
+    assert not mc.requires_grad
+    short = rl.terminal_advantages(table, step, value, returns, lam=0.5)
+    torch.testing.assert_close(short, torch.tensor([0.35, 0.125, -0.15, 0.3, -0.7, 0.2]))
+    with pytest.raises(ValueError, match="complete"):
+        rl.terminal_advantages(table, step.roll(1), value, returns, lam=0.5)
+
+
+@pytest.mark.parametrize("layout", ["padded", "packed"])
+def test_residual_cache_matches_uncached_updates_without_changing_encoder(layout):
+    torch.manual_seed(21)
+    ref = DraftTransformer(6, d=8, heads=2, layers=1).eval()
+    actor = copy.deepcopy(ref)
+    actor.configure_updates("residual")
+    log = decision_log(6)
+    rows = torch.arange(len(log["action"]))
+    with torch.no_grad():
+        torch.testing.assert_close(padded(actor, log, rows), padded(ref, log, rows), rtol=0, atol=0)
+    control = copy.deepcopy(actor)
+    rewards = np.linspace(0.0, 1.0, len(rows))
+    args = SimpleNamespace(epochs=2, minibatch=7, clip=0.2, kl=0.05, learner_layout=layout, capacity="full")
+    rl.learn_draft(control, ref, torch.optim.SGD([control.residual.weight], lr=0.3), log, rewards, args, seed=4)
+    args.capacity = "residual"
+    rl.learn_draft(actor, ref, torch.optim.SGD([actor.residual.weight], lr=0.3), log, rewards, args, seed=4)
+    torch.testing.assert_close(padded(actor, log, rows), padded(control, log, rows), rtol=1e-5, atol=1e-6)
+    assert not torch.equal(actor.residual.weight, torch.zeros_like(actor.residual.weight))
+    for name, weight in ref.state_dict().items():
+        torch.testing.assert_close(actor.state_dict()[name], weight, rtol=0, atol=0)
+
+
+def test_critic_learns_from_terminal_rewards_and_resumes(tmp_path):
+    torch.manual_seed(7)
+    actor = DraftTransformer(6, d=8, heads=2, layers=1).eval()
+    ref, critic = copy.deepcopy(actor), rl.DraftCritic(6)
+    opt = torch.optim.Adam([*actor.parameters(), *critic.parameters()], lr=0.01)
+    log = decision_log(6)
+    split = 21
+    log["table"] = torch.arange(2).repeat_interleave(split)
+    log["step"] = torch.arange(split).repeat(2)
+    log["critic"] = rl.critic_inputs(critic, log, None, None, "train", None, 6)
+    rewards = np.array([1.0, 0.0])
+    args = SimpleNamespace(epochs=3, minibatch=7, clip=0.2, kl=0.05, gae_lambda=0.95)
+
+    def update(seed):
+        with torch.no_grad():
+            log["value"] = critic(log["critic"])
+        return rl.learn_draft(actor, ref, opt, log, rewards, args, seed, critic=critic)
+
+    initial = update(0)
+    path = tmp_path / "state.pt"
+    save_checkpoint(path, {"model": actor.state_dict(), "critic": critic.state_dict(), "opt": opt.state_dict()})
+    later = update(1)
+    assert later["value_mse"] < initial["value_mse"]
+    expected = critic(log["critic"]).detach()
+    state = torch.load(path, weights_only=True)
+    actor.load_state_dict(state["model"])
+    critic.load_state_dict(state["critic"])
+    opt.load_state_dict(state["opt"])
+    assert update(1) == later
+    torch.testing.assert_close(critic(log["critic"]), expected, atol=0, rtol=0)
+
+
+def test_privileged_critic_changes_only_future_trajectory_features():
+    torch.manual_seed(14)
+    actor = DraftTransformer(6, d=8, heads=2, layers=1).eval()
+    critic = rl.DraftCritic(6, privileged=True)
+    log = decision_log(6)
+    log["offers"] = torch.ones(1, 42, 8, 15, dtype=torch.int16)
+    pools = torch.ones(1, 8, 42, dtype=torch.int16)
+    tables = [{"packs": np.arange(24).reshape(3, 8), "deals": ["opp"]}]
+    frozen = SimpleNamespace(
+        packs=lambda split: np.ones((24, 15), dtype=np.int16),
+        field=lambda split: {"opp": (0,) * 40},
+    )
+    initial = rl.critic_inputs(critic, log, pools, frozen, "train", tables, 6)
+    pools[:, 1:, 10] = 2
+    later = rl.critic_inputs(critic, log, pools, frozen, "train", tables, 6)
+    torch.testing.assert_close(initial[:11], later[:11], rtol=0, atol=0)
+    assert not torch.equal(initial[11:], later[11:])
+    before = padded(actor, log, torch.arange(42))
+    log["offers"][:, :, 1:, :] = 3
+    changed = rl.critic_inputs(critic, log, pools, frozen, "train", tables, 6)
+    assert not torch.equal(later[0], changed[0])
+    torch.testing.assert_close(before, padded(actor, log, torch.arange(42)), rtol=0, atol=0)
 
 
 def test_game_allocation_separates_deck_quality_from_game_noise():

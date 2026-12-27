@@ -6,9 +6,11 @@ python scripts/train.py --model transformer --epochs 3
 
 import argparse
 import json
+import resource
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -50,6 +52,476 @@ def predict(model, t: dict, device, bs=4096) -> np.ndarray:
     return torch.cat(out).numpy()
 
 
+def run_draft_epoch(model, auxiliary, task, episodes, opt, labels, deadline):
+    from bolt import rl, sim
+
+    positions = sim.PACK * sim.ROUNDS
+    metrics = torch.zeros((positions, 3), dtype=torch.float64)
+    calibration = torch.zeros((10, 3), dtype=torch.float64)
+    aux_sum = aux_count = 0.0
+    drafts = 0
+    for ids, packs, choices in episodes:
+        if time.monotonic() >= deadline:
+            return None
+        offers = torch.as_tensor(packs, dtype=torch.long)
+        picks = torch.as_tensor(choices, dtype=torch.long)
+        logits, pools, memory = rl.draft_sequence(model, offers, picks)
+        eligible = ~sim.forced_picks(offers)[0]
+        selected = logits.log_softmax(-1).gather(-1, picks[..., None]).squeeze(-1)
+        loss = -(selected * eligible).sum() / eligible.sum().clamp_min(1)
+        if auxiliary is not None:
+            search = model.card(offers).sum(-2) / sim.PACK
+            label_options = {}
+            if task == "wheel":
+                # The action is revealed only to this conditional target, not to draft_sequence.
+                action = model.card(picks + 1)
+            else:
+                action = model.card(pools).sum(-2) / positions
+                if task == "maindeck":
+                    actual = [labels.get(key) for key in ids]
+                    zero = np.zeros(model.n_cards, dtype=np.uint8)
+                    label_options = {
+                        "pools": pools,
+                        "decks": torch.as_tensor(np.stack([zero if row is None else row for row in actual])),
+                        "labeled": torch.tensor([row is not None for row in actual]),
+                    }
+            context = memory.reshape(*picks.shape, -1)
+            estimate = auxiliary(torch.cat((search, action, context), dim=-1))
+            targets, copies = rl.history_targets(task, offers, picks, model.n_cards, **label_options)
+            if task == "future":
+                terms = copies * F.poisson_nll_loss(estimate, targets, reduction="none")
+            else:
+                terms = copies * F.softplus(estimate) - targets * estimate
+            total, denom = terms.sum(), copies.sum()
+            loss = loss + total / denom.clamp_min(1)
+            aux_sum += total.detach().item()
+            aux_count += denom.item()
+        if not torch.isfinite(loss):
+            raise FloatingPointError("non-finite Premier imitation loss")
+        if opt is not None:
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(opt.param_groups[0]["params"], 1.0, error_if_nonfinite=True)
+            opt.step()
+        with torch.no_grad():
+            confidence, chosen = logits.detach().softmax(-1).max(-1)
+            hits = chosen == picks
+            metrics[:, 0] += eligible.sum(0)
+            metrics[:, 1] += (hits & eligible).sum(0)
+            metrics[:, 2] -= (selected.detach() * eligible).sum(0)
+            bins = (confidence[eligible] * len(calibration)).long().clamp_max(len(calibration) - 1)
+            weights = torch.stack(
+                (torch.ones_like(confidence[eligible]), confidence[eligible], hits[eligible]), 1
+            ).double()
+            calibration.index_add_(0, bins, weights)
+        drafts += len(picks)
+    count, hits, nll = metrics.sum(0).tolist()
+    if not drafts or not count:
+        raise ValueError("need complete draft histories with non-forced decisions")
+    return {
+        "drafts": drafts,
+        "choices": int(count),
+        "accuracy": hits / count,
+        "log_loss": nll / count,
+        "log_loss_by_pick": [nll / n if n else None for n, _, nll in metrics.tolist()],
+        "calibration_error": float((calibration[:, 1] - calibration[:, 2]).abs().sum() / count),
+        "aux_loss": aux_sum / aux_count if aux_count else None,
+        "aux_exposures": int(aux_count),
+    }
+
+
+def premier_imitation(a):
+    from bolt import builder_data, cards, models, play_arena, premier, premier_data
+
+    start = time.monotonic()
+    deadline = start + a.budget_seconds
+    torch.set_num_threads(a.threads)
+    torch.manual_seed(a.seed)
+    torch.backends.mha.set_fastpath_enabled(False)
+    rng = np.random.default_rng(a.seed)
+    catalog = play_arena.Catalog.engine()
+    frozen = premier_data.read_frozen(a.premier, catalog, benchmark=not a.fixture)
+    names = frozen.manifest["cards"]
+    if a.init:
+        model, initial = premier.load_draft_weights(Path(a.init), len(names), names=names)
+        if model.history_mode and a.history_mode != model.history_mode:
+            raise ValueError("initial draft checkpoint uses a different history mode")
+    else:
+        model, initial = MODELS["transformer"](len(names)), None
+    if not model.history_mode:
+        model.configure_history(a.history_mode)
+    encoder = None
+    if a.card_encoder:
+        artifact = torch.load(a.card_encoder, map_location="cpu", weights_only=True)
+        models.use_card_vectors(model, artifact, names, padded=True)
+        encoder = {"digest": artifact["digest"], "provenance": artifact["provenance"]}
+    auxiliary = None
+    labels = {"train": {}, "val": {}}
+    builder_id = None
+    if a.auxiliary == "maindeck":
+        data = builder_data.read_builder(a.builder_data, cards.CardInfo(), catalog)
+        if data.manifest["premier"] != frozen.manifest["id"]:
+            raise ValueError("deck labels must come from the same Premier histories")
+        builder_id = data.manifest["id"]
+        for split in labels:
+            for ids, _, decks in data.batches(split, 256, with_ids=True):
+                labels[split].update(zip(ids.tolist(), decks, strict=True))
+    parameters = list(model.parameters())
+    if a.auxiliary != "none":
+        auxiliary = torch.nn.Linear(2 * model.card.embedding_dim + model.history.hidden_size, len(names))
+        parameters.extend(auxiliary.parameters())
+    opt = torch.optim.AdamW(parameters, lr=a.lr)
+    out = a.out
+    checkpoint = a.checkpoint
+    if out.exists() or checkpoint.exists():
+        raise ValueError("use a new imitation output and checkpoint")
+    identity = {
+        "manifest": frozen.manifest["id"],
+        "scope": frozen.manifest["scope"],
+        "initial": initial,
+        "history_mode": a.history_mode,
+        "auxiliary": a.auxiliary,
+        "builder_labels": builder_id,
+        "encoder": encoder,
+        "seed": a.seed,
+        "threads": a.threads,
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "budget_seconds": a.budget_seconds,
+        "draft_batch": a.draft_batch,
+        "train_limit": a.draft_limit,
+        "val_limit": a.dev_limit,
+    }
+    history = []
+    best = float("inf")
+    for epoch in range(1, a.epochs + 1):
+        model.train()
+        train = run_draft_epoch(
+            model,
+            auxiliary,
+            a.auxiliary,
+            frozen.histories("train", a.draft_batch, rng=rng, limit=a.draft_limit),
+            opt,
+            labels["train"],
+            deadline,
+        )
+        if train is None:
+            break
+        model.eval()
+        with torch.no_grad():
+            val = run_draft_epoch(
+                model,
+                auxiliary,
+                a.auxiliary,
+                frozen.histories("val", a.draft_batch, limit=a.dev_limit),
+                None,
+                labels["val"],
+                deadline,
+            )
+        if val is None:
+            break
+        if val["log_loss"] < best:
+            best = val["log_loss"]
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            temp = checkpoint.with_suffix(".tmp")
+            torch.save(model.state_dict(), temp)
+            temp.replace(checkpoint)
+        history.append({"epoch": epoch, "train": train, "val": val, "elapsed_seconds": time.monotonic() - start})
+        premier.atomic_json(out, {"identity": identity, "epochs": history, "status": "running"})
+    status = "complete" if len(history) == a.epochs else "budget_reached"
+    premier.atomic_json(
+        out,
+        {"identity": identity, "epochs": history, "status": status, "elapsed_seconds": time.monotonic() - start},
+    )
+    return history
+
+
+def premier_encoder(a):
+    from bolt import builder_data, cards, data, models, play_arena, premier, premier_data, sim
+
+    start = time.monotonic()
+    torch.set_num_threads(a.threads)
+    catalog = play_arena.Catalog.engine()
+    info = cards.CardInfo()
+    frozen = premier_data.read_frozen(a.premier, catalog, benchmark=not a.fixture)
+    builds = builder_data.read_builder(a.builder_data, info, catalog)
+    if builds.manifest["premier"] != frozen.manifest["id"] or info.names != frozen.manifest["cards"]:
+        raise ValueError("encoder needs draft and builder labels from the same Premier histories")
+    oracle = a.oracle or data.ASSETS / "FDN_oracle.json"
+    printed = cards.printed_features(info, json.loads(oracle.read_text()))
+    labels = np.zeros((2, 2, info.n), dtype=np.int64)
+    for _, offers, picks in frozen.histories("train", a.draft_batch, limit=a.draft_limit):
+        if time.monotonic() - start > a.budget_seconds:
+            raise TimeoutError("encoder budget ended before train histories were counted")
+        free = ~sim.forced_picks(torch.from_numpy(offers))[0].numpy()
+        distinct = np.sort(offers[free], axis=1)
+        unique = np.diff(distinct, axis=1, prepend=0) > 0
+        labels[0, 0] += np.bincount(distinct[unique] - 1, minlength=info.n)
+        labels[0, 1] += np.bincount(picks[free], minlength=info.n)
+    for pools, decks in builds.batches("train", a.draft_batch, limit=a.draft_limit):
+        if time.monotonic() - start > a.budget_seconds:
+            raise TimeoutError("encoder budget ended before train pools were counted")
+        labels[1, 0] += pools.sum(0, dtype=np.int64)
+        labels[1, 1] += np.minimum(pools, decks).sum(0, dtype=np.int64)
+    train_seconds = time.monotonic()
+    shared = a.encoder_layout == "shared"
+    actor, builder = models.fit_card_vectors(printed, labels, shared=shared, steps=a.encoder_steps, seed=a.seed)
+    out = a.out
+    out.mkdir(parents=True, exist_ok=False)
+    provenance = {
+        "layout": a.encoder_layout,
+        "premier": frozen.manifest["id"],
+        "builder": builds.manifest["id"],
+        "oracle": premier_data.file_digest(oracle),
+        "features": cards.PRINTED_FEATURES,
+        "steps": a.encoder_steps,
+        "train_limit_per_task": a.draft_limit,
+        "seed": a.seed,
+        "counts_seconds": train_seconds - start,
+    }
+    if time.monotonic() - start > a.budget_seconds:
+        raise TimeoutError("encoder fitting exceeded its elapsed budget")
+    catalog_id = models.catalog_digest(info.names)
+    artifacts = {}
+    for role, vec in (("drafter", actor), ("builder", builder)):
+        digest = models.encoding_digest(vec, catalog_id).hex()
+        artifacts[role] = {"digest": digest, "bytes": vec.numel() * vec.element_size()}
+        torch.save(
+            {"version": 1, "names": info.names, "vectors": vec, "digest": digest, "provenance": provenance},
+            out / f"{role}.pt",
+        )
+    premier.atomic_json(
+        out / "report.json",
+        {
+            "provenance": provenance,
+            "artifacts": artifacts,
+            "elapsed_seconds": time.monotonic() - start,
+            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        },
+    )
+
+
+def transfer_inputs(snapshots, mode):
+    from bolt import cards
+
+    canon = {}
+    for dataset in snapshots:
+        for row in json.loads((dataset.path / "printed.json").read_text()):
+            canon.setdefault(row["name"], row)
+    names = sorted(canon)
+    indexes = {key: i + 1 for i, key in enumerate(names)}
+    static = SimpleNamespace(info=[{"name": n, "color": "".join(canon[n].get("colors") or [])} for n in names])
+    if mode == "ids":
+        features = np.empty((len(names), 0), dtype=np.float32)
+    else:
+        features = cards.printed_features(static, canon.values())
+        if mode == "rules-text":
+            features = np.concatenate((features, cards.rules_features(names, canon.values())), axis=1)
+    maps = {
+        dataset.manifest["id"]: np.asarray([0, *(indexes[n] for n in dataset.manifest["cards"])], dtype=np.int64)
+        for dataset in snapshots
+    }
+    return names, features, maps
+
+
+def transfer_pick_rows(model, dataset, mapping, packs, picked):
+    from bolt import rl, sim
+
+    offers = torch.from_numpy(mapping[packs])
+    picks = torch.from_numpy(mapping[picked + 1] - 1)
+    free = ~sim.forced_picks(offers)[0]
+    logits, _, _ = rl.draft_sequence(model, offers, picks, layout=dataset.layout)
+    logits, labels = logits[free], picks[free]
+    return logits, labels
+
+
+def transfer_report(model, dataset, mapping, known, args):
+    bins = torch.zeros((3, 10, 3), dtype=torch.float64)
+    totals = torch.zeros((3, 3), dtype=torch.float64)
+    model.eval()
+    known = torch.as_tensor(known, dtype=torch.bool)
+    with torch.no_grad():
+        for _, packs, picks in dataset.histories("val", args.draft_batch, limit=args.dev_limit):
+            logits, labels = transfer_pick_rows(model, dataset, mapping, packs, picks)
+            scores = logits.log_softmax(-1)
+            loss = -scores.gather(1, labels[:, None]).squeeze(1)
+            confidence, predicted = scores.max(-1)
+            conf = confidence.exp()
+            match = predicted == labels
+            reprint = known[labels]
+            for group, mask in enumerate((torch.ones_like(match), reprint, ~reprint)):
+                totals[group] += torch.stack((mask.sum(), (match & mask).sum(), loss[mask].sum())).double()
+                index = (conf[mask] * 10).long().clamp_max(9)
+                values = torch.stack((torch.ones_like(conf[mask]), conf[mask], match[mask]), dim=1).double()
+                bins[group].index_add_(0, index, values)
+    return {
+        group: {
+            "picks": int(n),
+            "agreement": correct / n if n else None,
+            "log_loss": loss / n if n else None,
+            "calibration_error": float((b[:, 1] - b[:, 2]).abs().sum() / n) if n else None,
+        }
+        for group, (n, correct, loss), b in zip(("all", "reprints", "unseen"), totals.tolist(), bins, strict=True)
+    }
+
+
+def transfer_fit(model, datasets, maps, args, opt, *, deadline, max_decisions, rngs):
+    """Round-robin full histories. Equal-pick arms use exactly the same non-forced decision budget."""
+    model.train()
+    batches = [
+        iter(data.histories("train", args.draft_batch, rng=rng)) for data, rng in zip(datasets, rngs, strict=True)
+    ]
+    counters = [{"drafts": 0, "picks": 0} for _ in batches]
+    active = list(range(len(batches)))
+    limit = None if max_decisions is None else max_decisions // len(batches)
+    status = "complete"
+    while active:
+        if time.monotonic() >= deadline:
+            status = "budget_reached"
+            break
+        for i in list(active):
+            episode = next(batches[i], None)
+            if episode is None:
+                if limit is not None and counters[i]["picks"] < limit:
+                    raise ValueError("source does not have the requested number of training decisions")
+                active.remove(i)
+                continue
+            _, packs, picks = episode
+            dataset = datasets[i]
+            logits, labels = transfer_pick_rows(model, dataset, maps[dataset.manifest["id"]], packs, picks)
+            if limit is not None:
+                take = limit - counters[i]["picks"]
+                logits, labels = logits[:take], labels[:take]
+            if len(labels):
+                loss = F.cross_entropy(logits, labels)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                opt.step()
+            counters[i]["drafts"] += len(picks)
+            counters[i]["picks"] += len(labels)
+            if limit is not None and counters[i]["picks"] == limit:
+                active.remove(i)
+    return status, counters
+
+
+def transfer_adapt(model, target, mapping, opt, args, known, retention, retention_map):
+    batches = iter(target.histories("train", args.draft_batch, rng=np.random.default_rng(args.seed + 1),
+                                   limit=args.adapt_drafts[-1]))  # fmt: skip
+    batch = None
+    used = 0
+    curve = []
+    start = time.monotonic()
+    for mark in args.adapt_drafts:
+        model.train()
+        while used < mark:
+            if batch is None or not len(batch[0]):
+                episode = next(batches, None)
+                if episode is None:
+                    raise ValueError(f"not enough complete target drafts for adaptation to {mark}")
+                batch = episode[1:]
+            count = min(len(batch[0]), mark - used)
+            logits, labels = transfer_pick_rows(model, target, mapping, batch[0][:count], batch[1][:count])
+            if len(labels):
+                opt.zero_grad(set_to_none=True)
+                F.cross_entropy(logits, labels).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                opt.step()
+            batch = batch[0][count:], batch[1][count:]
+            used += count
+        curve.append(
+            {
+                "drafts": mark,
+                "elapsed_seconds": time.monotonic() - start,
+                "target": transfer_report(model, target, mapping, known, args),
+                "retention": transfer_report(model, retention, retention_map, known, args),
+            }
+        )
+    return curve
+
+
+def transfer_experiment(args):
+    from bolt import cards, models, premier, premier_data
+
+    if args.out.exists() or args.checkpoint.exists():
+        raise ValueError("use new transfer output and checkpoint paths")
+    start = time.monotonic()
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(args.seed)
+    torch.backends.mha.set_fastpath_enabled(False)
+    sources = [premier_data.read_transfer(path) for path in args.transfer_sources]
+    target = premier_data.read_transfer(args.transfer_target, splits=("val",))
+    retention = next((s for s in sources if s.manifest["format"]["expansion"] == "FDN"), None)
+    if args.transfer_retention:
+        retention = premier_data.read_transfer(args.transfer_retention, splits=("val",))
+    if retention is None or retention.manifest["format"]["expansion"] != "FDN":
+        raise ValueError("include a frozen FDN retention set in --transfer-sources or --transfer-retention")
+    if len({obj.manifest["format"]["expansion"] for obj in (*sources, target)}) != len(sources) + 1:
+        raise ValueError("the target expansion must be held out and training expansions must differ")
+    snapshots = [*sources, target, retention]
+    if any(item.layout.rounds != sources[0].layout.rounds for item in snapshots):
+        raise ValueError("use compatible three-pack source and target drafts")
+    names, features, maps = transfer_inputs(snapshots, args.transfer_features)
+    known = np.zeros(len(names) + 1, dtype=bool)
+    for dataset in sources:
+        known[maps[dataset.manifest["id"]][1:]] = True
+    model = models.DraftTransformer(
+        len(names), d=96, heads=4, layers=2, position_stride=15, rounds=sources[0].layout.rounds
+    )
+    model.card = models.TransferCards(features, known[1:], 96, args.transfer_features)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    deadline = start + args.budget_seconds
+    train_start = time.monotonic()
+    status, training = transfer_fit(
+        model, sources, maps, args, opt, deadline=deadline, max_decisions=args.transfer_picks,
+        rngs=[np.random.default_rng(args.seed) for _ in sources],
+    )  # fmt: skip
+    target_map = maps[target.manifest["id"]]
+    retention_map = maps[retention.manifest["id"]]
+    source_picks = sum(row["picks"] for row in training)
+    identity = {
+        "features": args.transfer_features, "feature_schema": cards.PRINTED_FEATURES,
+        "text_schema": cards.TEXT_FEATURES if args.transfer_features == "rules-text" else None,
+        "sources": [item.manifest["id"] for item in sources], "target": target.manifest["id"],
+        "retention": retention.manifest["id"], "seed": args.seed, "draft_batch": args.draft_batch,
+        "pick_budget": args.transfer_picks, "budget_seconds": args.budget_seconds,
+        "catalog": models.catalog_digest(names).hex(), "outcome": "pick prediction only",
+    }  # fmt: skip
+    result = {
+        "identity": identity,
+        "fit_status": status,
+        "training": training,
+        "fit_seconds": time.monotonic() - train_start,
+        "source_seconds": time.monotonic() - start,
+        "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+    }
+    if not source_picks or (args.transfer_picks is not None and source_picks != args.transfer_picks):
+        premier.atomic_json(args.out, result | {"status": "incomplete_source_budget"})
+        return
+    result["zero_shot"] = transfer_report(model, target, target_map, known[1:], args)
+    result["before_adaptation_retention"] = transfer_report(model, retention, retention_map, known[1:], args)
+    args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"identity": identity, "names": names, "weights": model.state_dict()}, args.checkpoint)
+    premier.atomic_json(args.out, result | {"status": "zero_shot_complete"})
+    if args.adapt_drafts:
+        target = premier_data.read_transfer(args.transfer_target, splits=("train",))
+        if target.manifest["id"] != identity["target"]:
+            raise ValueError("target changed after zero-shot assessment")
+        if args.transfer_correction:
+            model.requires_grad_(False)
+            model.card.identities.requires_grad_(True)
+            model.card.adapt(torch.as_tensor(target_map[1:]))
+        else:
+            model.card.known[torch.as_tensor(target_map[1:])] = True
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
+        result["adaptation"] = transfer_adapt(model, target, target_map, opt, args, known[1:], retention, retention_map)
+        adapted = args.checkpoint.with_name(f"{args.checkpoint.stem}-adapted.pt")
+        torch.save(
+            {"identity": identity, "names": names, "weights": model.state_dict(), "adapted": args.adapt_drafts[-1],
+             "learned_id_correction": model.card.use_correction}, adapted,
+        )  # fmt: skip
+    premier.atomic_json(args.out, result | {"status": "complete"})
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=list(MODELS), default="mlp")
@@ -60,7 +532,72 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="train on the first N picks only (smoke test)")
     ap.add_argument("--init", default="", help="start from this checkpoint (fine-tuning)")
     ap.add_argument("--name", default="", help="results/checkpoint name (default: the model name)")
+    ap.add_argument("--premier", type=Path, help="ordered Premier freeze instead of legacy pick arrays")
+    ap.add_argument("--history-mode", choices=("prefix", "state"), default="prefix")
+    ap.add_argument("--auxiliary", choices=("none", "wheel", "maindeck", "future"), default="none")
+    ap.add_argument("--builder-data", type=Path)
+    ap.add_argument("--encoder-layout", choices=("shared", "separate"), help="fit train-only catalog vectors")
+    ap.add_argument("--encoder-steps", type=int, default=200)
+    ap.add_argument("--oracle", type=Path, help="printed metadata (rules text is not used)")
+    ap.add_argument("--card-encoder", type=Path, help="package pretrained catalog vectors in the drafter")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--checkpoint", type=Path)
+    ap.add_argument("--fixture", action="store_true")
+    ap.add_argument("--draft-batch", type=int, default=4)
+    ap.add_argument("--draft-limit", type=int)
+    ap.add_argument("--dev-limit", type=int)
+    ap.add_argument("--budget-seconds", type=float, default=3600)
+    ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--freeze-transfer", type=Path, help="prepare pick-only histories from a local 17Lands draft file")
+    ap.add_argument("--set", dest="expansion", type=str)
+    ap.add_argument("--pack-picks", type=int, choices=(13, 14, 15))
+    ap.add_argument("--transfer-sources", type=Path, nargs="+")
+    ap.add_argument("--transfer-target", type=Path)
+    ap.add_argument("--transfer-retention", type=Path)
+    ap.add_argument("--transfer-features", choices=("ids", "printed", "rules-text"), default="printed")
+    ap.add_argument("--transfer-picks", type=int, help="equal total decisions; omit for elapsed matching")
+    ap.add_argument("--adapt-drafts", type=int, nargs="*", default=[1000, 5000])
+    ap.add_argument(
+        "--transfer-correction", action="store_true", help="adapt only the zero-initialized card correction"
+    )
     a = ap.parse_args()
+    if a.freeze_transfer:
+        from bolt import premier_data, sim
+
+        if not a.pack_picks or not a.out or not a.oracle or not a.expansion:
+            ap.error("transfer freeze requires --set, --pack-picks, --oracle and --out")
+        layout = sim.DraftFormat(a.pack_picks)
+        manifest = premier_data.freeze_transfer(a.out, a.freeze_transfer, a.oracle, a.expansion.upper(), layout,
+                                                 limit=a.limit or None)  # fmt: skip
+        print(json.dumps({"id": manifest["id"], "counts": manifest["counts"], "scope": manifest["scope"]}))
+        return
+    if a.transfer_sources:
+        if not 1 <= len(a.transfer_sources) <= 2 or not a.transfer_target or not a.out or not a.checkpoint:
+            ap.error("supply one or two sources, a withheld target, and new report and checkpoint paths")
+        if (
+            min(a.budget_seconds, a.draft_batch, a.threads, a.lr) <= 0 or a.seed < 0
+            or a.adapt_drafts != sorted(set(a.adapt_drafts)) or any(n < 1 for n in a.adapt_drafts)
+            or (a.transfer_picks is not None and (a.transfer_picks <= 0 or a.transfer_picks % 2))
+        ):  # fmt: skip
+            ap.error("use a positive even optional pick budget and increasing adaptation milestones")
+        transfer_experiment(a)
+        return
+    if a.premier:
+        counts = (a.draft_batch, a.threads, a.epochs, a.budget_seconds, a.lr, a.encoder_steps)
+        if min(counts) <= 0 or any(x is not None and x <= 0 for x in (a.draft_limit, a.dev_limit)) or a.seed < 0:
+            ap.error("use positive Premier budgets and counts and a nonnegative seed")
+        if a.encoder_layout:
+            if not a.out or not a.builder_data or a.out.exists():
+                ap.error("encoder fitting needs --builder-data and a new --out directory")
+            premier_encoder(a)
+        else:
+            if not a.out or not a.checkpoint or (a.auxiliary == "maindeck" and not a.builder_data):
+                ap.error("Premier imitation needs --out and --checkpoint; maindeck also needs --builder-data")
+            premier_imitation(a)
+        return
+    if a.encoder_layout or a.card_encoder:
+        ap.error("card encoder experiments require --premier")
     name = a.name or a.model
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
