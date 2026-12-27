@@ -1,4 +1,5 @@
 import gzip
+import json
 from csv import writer
 from types import SimpleNamespace
 
@@ -6,10 +7,14 @@ import numpy as np
 import pytest
 import torch
 from train_builder import _strength_validation, supervised
+from train_premier import frozen_builder
 
-from bolt.builder_checkpoint import load
+# isort: split
+from bolt import builder_eval
+
+# isort: split
+from bolt.builder_checkpoint import load, save
 from bolt.builder_data import freeze_builder, read_builder
-from bolt.builder_eval import offline_report, outcome_batches, paired_report
 from bolt.cards import BASIC_OF, CardInfo
 from bolt.data import split_of
 from bolt.deck_builder import DeckBuilder, legal_deck
@@ -17,7 +22,7 @@ from bolt.deck_strength import DeckStrength, OutcomeData, prediction_metrics, wr
 from bolt.judge import DeckJudge
 from bolt.play_arena import Catalog, fingerprint
 from bolt.premier import deck_ids
-from bolt.premier_data import freeze, read_frozen
+from bolt.premier_data import file_digest, freeze, read_frozen
 
 
 @pytest.fixture
@@ -157,7 +162,7 @@ def test_join_complete_histories_by_first_game_and_train_one_fixture_epoch(tmp_p
     supervised(config, cards, catalog)
     model, meta = load(config.out, "builder", cards, catalog)
     assert meta["provenance"]["dataset"] == manifest["id"]
-    report = offline_report(data.batches("val", 1), model.build, cards)
+    report = builder_eval.offline_report(data.batches("val", 1), model.build, cards)
     assert report["pools"] == 1 and report["legality"] == 1.0
     assert report["inference_ms_per_deck"] > 0 and report["peak_tree_rss_mib"] > 0
     with pytest.raises(ValueError, match="incompatible checkpoint kind"):
@@ -253,7 +258,7 @@ def test_outcome_pipeline_uses_physical_seats_split_and_pilot(tmp_path, card_inf
     def play(jobs):
         return [{"result": f"p{job[3]}"} if job[3] == 0 else {"result": "move_cap"} for job in jobs]
 
-    batches = outcome_batches(
+    batches = builder_eval.outcome_batches(
         data,
         "train",
         entries,
@@ -313,7 +318,7 @@ def test_paired_builder_uses_identical_pool_field_and_starts(card_info):
     def play(jobs):
         return [{"result": "turn_cap"} if job[3] == 0 else {"result": "p1"} for job in jobs]
 
-    report, played = paired_report(
+    report, played = builder_eval.paired_report(
         tables, {"o": (1,) * 40}, records, model, cards, scorer=rank, play=play, identity="fixture"
     )
     assert report["selected"] == {"incumbent": 2}
@@ -323,3 +328,55 @@ def test_paired_builder_uses_identical_pool_field_and_starts(card_info):
         assert control["seat"] == candidate["seat"] and control["on_play"] == candidate["on_play"]
         assert control["jobs"][0][2:] == candidate["jobs"][0][2:]
         assert control["jobs"][0][1 - control["seat"]] == candidate["jobs"][0][1 - control["seat"]]
+
+
+def test_frozen_builder_requires_matching_robust_reports_and_replays_pools(tmp_path, card_info):
+    cards = card_info
+    catalog = _catalog(cards)
+    path, benchmark = tmp_path / "builder.pt", tmp_path / "baseline.json"
+    benchmark.write_text("{}")
+    model = DeckBuilder(cards, d=8, heads=2, layers=1, dropout=0).eval()
+    source = {"premier": "freeze", "scope": "benchmark"}
+    save(path, model, "builder", cards, catalog, provenance=source)
+    _, builder_id = load(path, "builder", cards, catalog)
+    smart = {"name": "smart-1x2", "engine": {"binary_sha256": "engine"}, "max_turns": 200, "max_moves": 20000}
+    identity = source | {
+        "split": "val",
+        "baseline_sha256": file_digest(benchmark),
+        "builder": builder_id,
+        "strength": None,
+        "game": smart,
+        "code": builder_eval.builder_code_identity(),
+    }
+    score = {"development_gain_supported": True, "gain_bounds": [0.05, 0.05], "engine_errors": 0}
+    paths = tmp_path / "smart.json", tmp_path / "raw.json"
+    args = SimpleNamespace(builder=path, builder_reports=paths, builder_strength=None)
+
+    def report(out, game, *, gain=score, pool_digest="pools"):
+        out.write_text(
+            json.dumps(
+                {
+                    "status": "complete",
+                    "identity": identity | {"game": game},
+                    "drafters": {"bot_ppo": {"cached_pools_sha256": pool_digest, "scores": {"challenger": gain}}},
+                }
+            )
+        )
+
+    raw = smart | {"name": "raw"}
+    report(paths[0], smart)
+    report(paths[1], raw, gain=score | {"gain_bounds": [-0.01, 0.1]})
+    with pytest.raises(ValueError, match="retain the greedy builder"):
+        frozen_builder(args, cards, catalog, "freeze", benchmark, "bot_ppo", None, smart)
+    report(paths[1], raw, pool_digest="other")
+    with pytest.raises(ValueError, match="matching completed"):
+        frozen_builder(args, cards, catalog, "freeze", benchmark, "bot_ppo", None, smart)
+    report(paths[1], raw)
+    build, pinned = frozen_builder(args, cards, catalog, "freeze", benchmark, "bot_ppo", None, smart)
+    pools = torch.ones((2, 8, 42), dtype=torch.int16)
+    pools[1, 0, :12] = 2
+    counts = np.zeros((2, cards.n), dtype=int)
+    counts[0, 0], counts[1, 0], counts[1, 1] = 42, 30, 12
+    expected = model.build(counts, allowed=builder_eval.playable_mask(cards, catalog))
+    np.testing.assert_array_equal(build(pools, [{"id": "a"}, {"id": "b"}]), expected)
+    assert pinned["sensitivity_report"] == file_digest(paths[1])

@@ -16,16 +16,22 @@ from train_premier import (
     budget_action,
     changed_keys,
     checkpoint_dir_for,
-    learn,
+    clear_decline,
     save_checkpoint,
     training_rewards,
 )
 
+# isort: split
+from bolt import rl
+
+# isort: split
 from bolt.data import ROOT, split_of
-from bolt.models import DraftTransformer
 from bolt.play_arena import Catalog
-from bolt.premier import Cache, EngineGameError, paired_legs, play_legs, score
 from bolt.premier_data import freeze, read_frozen, schedule_tables
+
+# isort: split
+from bolt.models import DraftTransformer
+from bolt.premier import Cache, EngineGameError, paired_legs, play_legs, score
 
 CARDS = ("Alpha, the First", "Beta")
 
@@ -280,7 +286,7 @@ def test_elapsed_resume_does_not_repeat_a_completed_check(tmp_path, monkeypatch,
     checks = []
     completed = []
 
-    def run_update(frozen, i, model, *args):
+    def run_update(frozen, i, model, *args, **kwargs):
         with torch.no_grad():
             next(model.parameters()).fill_(i)
         clock[0] += 12
@@ -385,16 +391,16 @@ def test_ppo_credits_the_better_drafts_picks_and_resumes(tmp_path):
     inputs = [log[key] for key in ("pool", "pack", "pack_number", "pick_number")]
     before = net(*inputs).softmax(1)[0, 0].item()
     rewards = np.array([0.75, 0.25])
-    learn(net, ref, opt, log, rewards, args, seed=7)
+    rl.learn_draft(net, ref, opt, log, rewards, args, seed=7)
     assert net(*inputs).softmax(1)[0, 0].item() > before
     ckpt = tmp_path / "state.pt"
     save_checkpoint(ckpt, {"model": net.state_dict(), "optimizer": opt.state_dict()})
-    learn(net, ref, opt, log, rewards, args, seed=8)
+    rl.learn_draft(net, ref, opt, log, rewards, args, seed=8)
     uninterrupted = net(*inputs).detach()
     state = torch.load(ckpt, weights_only=True)
     net.load_state_dict(state["model"])
     opt.load_state_dict(state["optimizer"])
-    learn(net, ref, opt, log, rewards, args, seed=8)
+    rl.learn_draft(net, ref, opt, log, rewards, args, seed=8)
     torch.testing.assert_close(net(*inputs), uninterrupted, rtol=0, atol=0)
 
 
@@ -462,7 +468,7 @@ def test_sampled_log_probabilities_and_cached_anchors_match_the_rescoring_ppo_up
     # With the sampling scores recorded during collection, and without them.
     for sample in ({**log, "logits": padded(ref, log, rows).clone()}, log):
         actual = copy.deepcopy(ref)
-        learn(actual, ref, torch.optim.SGD(actual.parameters(), lr=0.1), sample, reward, args, seed=9)
+        rl.learn_draft(actual, ref, torch.optim.SGD(actual.parameters(), lr=0.1), sample, reward, args, seed=9)
         torch.testing.assert_close(padded(actual, log, rows), padded(expected, log, rows), atol=1e-5, rtol=1e-4)
 
 
@@ -474,21 +480,120 @@ def test_all_forced_adam_update_keeps_momentum_and_resumes(tmp_path):
     log = decision_log(6)
     args = SimpleNamespace(epochs=1, minibatch=21, clip=0.2, kl=0.05, learner_layout="packed", skip_forced=False)
     reward = np.array([0.9, 0.2])
-    learn(policy, ref, opt, log, reward, args, seed=15)  # establish nonzero moments
+    rl.learn_draft(policy, ref, opt, log, reward, args, seed=15)  # establish nonzero moments
     ckpt = tmp_path / "momentum.pt"
     save_checkpoint(ckpt, {"model": policy.state_dict(), "optimizer": opt.state_dict()})
     pack = log["pack"]
     forced = {**log, "pack": (pack != 0).to(pack.dtype) * (log["action"][:, None] + 1)}
-    learn(policy, ref, opt, forced, reward, args, seed=16)
+    rl.learn_draft(policy, ref, opt, forced, reward, args, seed=16)
     resumed = copy.deepcopy(ref)
     resumed_opt = torch.optim.Adam(resumed.parameters(), lr=1e-3)
     state = torch.load(ckpt, weights_only=True)
     resumed.load_state_dict(state["model"])
     resumed_opt.load_state_dict(state["optimizer"])
     args.skip_forced = True
-    learn(resumed, ref, resumed_opt, forced, reward, args, seed=16)
+    rl.learn_draft(resumed, ref, resumed_opt, forced, reward, args, seed=16)
     torch.testing.assert_close(resumed.state_dict(), policy.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(resumed_opt.state_dict()["state"], opt.state_dict()["state"], rtol=0, atol=0)
+
+
+def test_clear_decline_uses_paired_conservative_bounds():
+    groups = [["a"], ["b"]]
+    best = {"a": (0.2, 0.2), "b": (0.4, 0.4)}
+    assert clear_decline({"a": (0.1, 0.1), "b": (0.3, 0.3)}, best, groups)
+    assert not clear_decline({"a": (0.1, 0.3), "b": (0.3, 0.3)}, best, groups)
+
+
+def test_draft_gae_does_not_mix_interleaved_tables():
+    table = torch.tensor([0, 1, 1, 0, 1, 0])
+    step = torch.tensor([0, 0, 1, 1, 2, 2])
+    value = torch.tensor([0.4, 0.3, 0.5, 0.6, 0.7, 0.8], requires_grad=True)
+    returns = torch.tensor([1.0, 0.0])
+    mc = rl.terminal_advantages(table, step, value, returns)
+    torch.testing.assert_close(mc, returns[table] - value)
+    assert not mc.requires_grad
+    short = rl.terminal_advantages(table, step, value, returns, lam=0.5)
+    torch.testing.assert_close(short, torch.tensor([0.35, 0.125, -0.15, 0.3, -0.7, 0.2]))
+    with pytest.raises(ValueError, match="complete"):
+        rl.terminal_advantages(table, step.roll(1), value, returns, lam=0.5)
+
+
+@pytest.mark.parametrize("layout", ["padded", "packed"])
+def test_residual_cache_matches_uncached_updates_without_changing_encoder(layout):
+    torch.manual_seed(21)
+    ref = DraftTransformer(6, d=8, heads=2, layers=1).eval()
+    actor = copy.deepcopy(ref)
+    actor.configure_updates("residual")
+    log = decision_log(6)
+    rows = torch.arange(len(log["action"]))
+    with torch.no_grad():
+        torch.testing.assert_close(padded(actor, log, rows), padded(ref, log, rows), rtol=0, atol=0)
+    control = copy.deepcopy(actor)
+    rewards = np.linspace(0.0, 1.0, len(rows))
+    args = SimpleNamespace(epochs=2, minibatch=7, clip=0.2, kl=0.05, learner_layout=layout, capacity="full")
+    rl.learn_draft(control, ref, torch.optim.SGD([control.residual.weight], lr=0.3), log, rewards, args, seed=4)
+    args.capacity = "residual"
+    rl.learn_draft(actor, ref, torch.optim.SGD([actor.residual.weight], lr=0.3), log, rewards, args, seed=4)
+    torch.testing.assert_close(padded(actor, log, rows), padded(control, log, rows), rtol=1e-5, atol=1e-6)
+    assert not torch.equal(actor.residual.weight, torch.zeros_like(actor.residual.weight))
+    for name, weight in ref.state_dict().items():
+        torch.testing.assert_close(actor.state_dict()[name], weight, rtol=0, atol=0)
+
+
+def test_critic_learns_from_terminal_rewards_and_resumes(tmp_path):
+    torch.manual_seed(7)
+    actor = DraftTransformer(6, d=8, heads=2, layers=1).eval()
+    ref, critic = copy.deepcopy(actor), rl.DraftCritic(6)
+    opt = torch.optim.Adam([*actor.parameters(), *critic.parameters()], lr=0.01)
+    log = decision_log(6)
+    split = 21
+    log["table"] = torch.arange(2).repeat_interleave(split)
+    log["step"] = torch.arange(split).repeat(2)
+    log["critic"] = rl.critic_inputs(critic, log, None, None, "train", None, 6)
+    rewards = np.array([1.0, 0.0])
+    args = SimpleNamespace(epochs=3, minibatch=7, clip=0.2, kl=0.05, gae_lambda=0.95)
+
+    def update(seed):
+        with torch.no_grad():
+            log["value"] = critic(log["critic"])
+        return rl.learn_draft(actor, ref, opt, log, rewards, args, seed, critic=critic)
+
+    initial = update(0)
+    path = tmp_path / "state.pt"
+    save_checkpoint(path, {"model": actor.state_dict(), "critic": critic.state_dict(), "opt": opt.state_dict()})
+    later = update(1)
+    assert later["value_mse"] < initial["value_mse"]
+    expected = critic(log["critic"]).detach()
+    state = torch.load(path, weights_only=True)
+    actor.load_state_dict(state["model"])
+    critic.load_state_dict(state["critic"])
+    opt.load_state_dict(state["opt"])
+    assert update(1) == later
+    torch.testing.assert_close(critic(log["critic"]), expected, atol=0, rtol=0)
+
+
+def test_privileged_critic_changes_only_future_trajectory_features():
+    torch.manual_seed(14)
+    actor = DraftTransformer(6, d=8, heads=2, layers=1).eval()
+    critic = rl.DraftCritic(6, privileged=True)
+    log = decision_log(6)
+    log["offers"] = torch.ones(1, 42, 8, 15, dtype=torch.int16)
+    pools = torch.ones(1, 8, 42, dtype=torch.int16)
+    tables = [{"packs": np.arange(24).reshape(3, 8), "deals": ["opp"]}]
+    frozen = SimpleNamespace(
+        packs=lambda split: np.ones((24, 15), dtype=np.int16),
+        field=lambda split: {"opp": (0,) * 40},
+    )
+    initial = rl.critic_inputs(critic, log, pools, frozen, "train", tables, 6)
+    pools[:, 1:, 10] = 2
+    later = rl.critic_inputs(critic, log, pools, frozen, "train", tables, 6)
+    torch.testing.assert_close(initial[:11], later[:11], rtol=0, atol=0)
+    assert not torch.equal(initial[11:], later[11:])
+    before = padded(actor, log, torch.arange(42))
+    log["offers"][:, :, 1:, :] = 3
+    changed = rl.critic_inputs(critic, log, pools, frozen, "train", tables, 6)
+    assert not torch.equal(later[0], changed[0])
+    torch.testing.assert_close(before, padded(actor, log, torch.arange(42)), rtol=0, atol=0)
 
 
 def test_game_allocation_separates_deck_quality_from_game_noise():

@@ -1,11 +1,14 @@
 """Pieces of the reinforcement-learning loop that are worth testing on their own."""
 
+from collections import defaultdict
+
 import torch
+from torch import nn
 
-from .sim import PACK, ROUNDS
+from .sim import DRAFT_INPUTS, PACK, ROUNDS, forced_picks
 
 
-def packed_draft_scorer(log):
+def packed_draft_scorer(log, *, cache_model=None):
     """Pack the collected rows once, then score each minibatch in its original row order."""
     round_number = log["pack_number"]
     local = torch.empty_like(round_number, dtype=torch.long)
@@ -16,18 +19,26 @@ def packed_draft_scorer(log):
             continue
         width = PACK * (rnd + 1)
         padded = torch.cat((log["pool"][rows, : width - 1], log["pack"][rows]), dim=1)
-        by_round[rnd] = padded[padded != 0].reshape(len(rows), width)
+        packed = padded[padded != 0].reshape(len(rows), width)
+        features = None
+        if cache_model is not None:
+            with torch.no_grad():
+                features = cache_model.packed_features(packed, round_number[rows], log["pick_number"][rows])
+        by_round[rnd] = packed, features
         local[rows] = torch.arange(len(rows), device=rows.device)
 
     def score(model, idx):
         rounds = round_number[idx]
         groups, scores = [], []
-        for rnd, cards in by_round.items():
+        for rnd, (cards, features) in by_round.items():
             pos = (rounds == rnd).nonzero(as_tuple=True)[0]
             if len(pos) == 0:
                 continue
             rows = idx[pos]
-            logits = model.packed_scores(cards[local[rows]], round_number[rows], log["pick_number"][rows])
+            if model is cache_model:
+                logits = model.score_features(*(feature[local[rows]] for feature in features))
+            else:
+                logits = model.packed_scores(cards[local[rows]], round_number[rows], log["pick_number"][rows])
             if len(pos) == len(idx):
                 return logits
             groups.append(pos)
@@ -67,3 +78,181 @@ def ppo_loss(logits, ref_logits, act, old_lp, adv, clip: float, kl_coef: float):
     with torch.no_grad():
         clipped = ((ratio - 1).abs() > clip).float().mean().item()
     return loss, {"clipped": clipped, "kl": kl.mean().item()}
+
+
+def terminal_advantages(table, step, value, rewards, lam=1.0):
+    """GAE with gamma=1 and only a terminal reward, in the original row order."""
+    width, remainder = divmod(len(value), len(rewards))
+    positions = table.long() * width + step
+    order = positions.argsort()
+    if remainder or not width or not torch.equal(positions[order], torch.arange(len(value), device=value.device)):
+        raise ValueError("Premier advantages require complete, nonoverlapping draft trajectories")
+    value = value.detach()
+    if lam == 1:
+        return rewards[table] - value
+    v = value[order].unflatten(0, (len(rewards), width))
+    end = rewards - v[:, -1]
+    advantage = torch.empty_like(v)
+    advantage[:, -1] = end
+    for t in range(v.shape[1] - 2, -1, -1):
+        end = v[:, t + 1] - v[:, t] + lam * end
+        advantage[:, t] = end
+    return torch.empty_like(value).index_copy_(0, order, advantage.flatten())
+
+
+class DraftCritic(nn.Module):
+    """Training-only estimate of final win rate from pre-action counts."""
+
+    def __init__(self, n_cards, *, privileged=False):
+        super().__init__()
+        self.privileged = privileged
+        self.net = nn.Sequential(nn.Linear((8 if privileged else 2) * n_cards + 2, 128), nn.GELU(), nn.Linear(128, 1))
+
+    def forward(self, features):
+        return self.net(features).squeeze(-1).sigmoid()
+
+
+def draft_counts(ids, n_cards):
+    flat = ids.reshape(-1, ids.shape[-1]).long()
+    count = torch.zeros(len(flat), n_cards + 1, dtype=torch.float32, device=flat.device)
+    count.scatter_add_(1, flat, torch.ones_like(flat, dtype=count.dtype))
+    return count[:, 1:].reshape(*ids.shape[:-1], n_cards)
+
+
+def critic_inputs(critic, log, pools, frozen, split, tables, n_cards):
+    visible = (
+        draft_counts(log["pool"], n_cards) / (ROUNDS * PACK),
+        draft_counts(log["pack"], n_cards) / PACK,
+        log["pack_number"][:, None].float() / (ROUNDS - 1),
+        log["pick_number"][:, None].float() / (PACK - 1),
+    )
+    if not critic.privileged:
+        return torch.cat(visible, dim=1)
+    opening = torch.as_tensor(frozen.packs(split)[[table["packs"] for table in tables]]).flatten(2)
+    per_round = draft_counts(opening, n_cards) / opening.shape[-1]
+    field = frozen.field(split)
+    field_counts = (
+        torch.stack(
+            [
+                torch.bincount(
+                    torch.as_tensor(tuple(card for key in t["deals"] for card in field[key])),
+                    minlength=n_cards,
+                ).float()
+                / len(t["deals"])
+                for t in tables
+            ]
+        )
+        / 40
+    )
+    schedule = torch.cat((per_round.flatten(1), field_counts), dim=1).repeat_interleave(ROUNDS * PACK, dim=0)
+    offers = log["offers"][:, :, 1:].flatten(2)
+    other_offers = draft_counts(offers, n_cards) / offers.shape[-1]
+    other_picks = draft_counts(pools[:, 1:].transpose(1, 2), n_cards)
+    prior = (other_picks.cumsum(1) - other_picks) / ((ROUNDS * PACK) * pools.shape[1])
+    return torch.cat((*visible, schedule, other_offers.flatten(0, 1), prior.flatten(0, 1)), dim=1)
+
+
+def learn_draft(model, ref, opt, log, reward, args, seed, *, critic=None):
+    """One clipped PPO update; learner rows may be shuffled only after computing returns."""
+    n = len(log["action"])
+    actions = log["action"].long()
+    rows = torch.arange(n)
+    batches = list(rows.split(args.minibatch))
+    packed = getattr(args, "learner_layout", "padded") == "packed"
+    cache_model = model if getattr(args, "capacity", "full") == "residual" else None
+    forced = forced_picks(log["pack"])[0] if getattr(args, "skip_forced", False) or critic is not None else None
+
+    def padded(policy, idx):
+        return policy(*(log[key][idx] for key in DRAFT_INPUTS))
+
+    scorer = packed_draft_scorer(log, cache_model=cache_model) if packed else padded
+    ref_scorer = scorer
+    if cache_model is not None and not packed:
+        with torch.no_grad():
+            groups = [model.padded_features(*(log[key][idx] for key in DRAFT_INPUTS)) for idx in batches]
+            features, pack = (torch.cat(group) for group in zip(*groups, strict=True))
+
+        def scorer(policy, idx):
+            return policy.score_features(features[idx], pack[idx])
+
+    def score_rows(policy, idx, score):
+        if not getattr(args, "skip_forced", False):
+            return score(policy, idx)
+        free = (~forced[idx]).nonzero(as_tuple=True)[0]
+        if len(free) == len(idx):
+            return score(policy, idx)
+        logits = torch.full((len(idx), policy.n_cards), -torch.inf)
+        logits.scatter_(1, actions[idx, None], 0.0)
+        return logits.index_copy(0, free, score(policy, idx[free])) if len(free) else logits
+
+    value_target = None
+    if critic is None:
+        advantage = torch.as_tensor((reward - reward.mean()) / (reward.std() + 1e-6), dtype=torch.float32)
+        advantage = advantage.repeat_interleave(n // len(reward))
+    else:
+        returns = torch.as_tensor(reward, dtype=torch.float32)
+        table, step = log["table"], log["step"]
+        value_target = returns[table]
+        advantage = terminal_advantages(table, step, log["value"], returns, args.gae_lambda)
+        free = advantage[~forced]
+        if len(free):
+            advantage = (advantage - free.mean()) / (free.std(unbiased=False) + 1e-6)
+        advantage = advantage.masked_fill(forced, 0.0)
+
+    with torch.no_grad():
+        sampled = log.get("logits")
+        if sampled is None:
+            sampled = torch.cat([score_rows(model, idx, scorer) for idx in batches])
+        anchor = torch.cat([score_rows(ref, idx, ref_scorer) for idx in batches])
+        old = log.get("old_logp")
+        if old is None:
+            old = sampled.log_softmax(1).gather(1, actions[:, None]).squeeze(1)
+    gen = torch.Generator().manual_seed(seed)
+    totals, steps = defaultdict(float), 0
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    actor_parameters = tuple(parameters)
+    if critic is not None:
+        parameters.extend(critic.parameters())
+    for _ in range(args.epochs):
+        for idx in torch.randperm(n, generator=gen).split(args.minibatch):
+            logits = score_rows(model, idx, scorer)
+            if critic is None:
+                loss, row = ppo_loss(logits, anchor[idx], actions[idx], old[idx], advantage[idx], args.clip, args.kl)
+            else:
+                valid = ~forced[idx]
+                if valid.any():
+                    use = idx[valid]
+                    loss, row = ppo_loss(
+                        logits[valid], anchor[use], actions[use], old[use], advantage[use], args.clip, args.kl
+                    )
+                else:
+                    loss, row = 0.0, {"clipped": 0.0, "kl": 0.0}
+                mse = (critic(log["critic"][idx]) - value_target[idx]).square().mean()
+                loss = loss + mse
+                totals["value_mse"] += mse.item()
+            if not torch.isfinite(loss):
+                raise FloatingPointError("non-finite Premier PPO loss")
+            opt.zero_grad(set_to_none=True)
+            if loss.requires_grad:
+                loss.backward()
+            if critic is None and not logits.requires_grad:
+                # Preserve Adam momentum for singleton actor batches.
+                for parameter in actor_parameters:
+                    parameter.grad = torch.zeros_like(parameter)
+            norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
+            opt.step()
+            with torch.no_grad():
+                lp = logits.log_softmax(1)
+                legal = torch.isfinite(lp)
+                lp = lp.masked_fill(~legal, 0.0)
+                totals["reference_kl"] += row["kl"]
+                totals["policy_kl"] += masked_kl(logits, sampled[idx]).mean().item()
+                totals["entropy"] += -(lp.exp() * legal * lp).sum(1).mean().item()
+                totals["clipped"] += row["clipped"]
+                totals["grad_norm"] += norm.item()
+            steps += 1
+    report = {key: value / steps for key, value in totals.items()}
+    if critic is not None:
+        error = (log["value"] - value_target).square()
+        report["collection_value_mse_by_pick"] = [error[step == t].mean().item() for t in range(int(step.max()) + 1)]
+    return report

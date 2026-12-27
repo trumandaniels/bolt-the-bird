@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 SEATS, ROUNDS, PACK = 8, 3, 14
 PASSING = (1, -1, 1)
 SEED_VERSION = "premier-v1"
+DRAFT_INPUTS = ("pool", "pack", "pack_number", "pick_number")
 
 
 def keyed_seed(base: int, *parts) -> int:
@@ -95,6 +96,7 @@ def run_tables(
     Returns pools (T, 8, 42) of ids+1 in pick order, and seat 0's decision log for learning:
     dict of pool (T*42, 42), pack (T*42, 15), pack_number, pick_number, action (card id), and,
     when seat 0 samples, logits: the sampling policy's score for every card at each pick.
+    Frozen sampling also records the chosen card's old_logp before the update.
     Pass materialized opening packs and one seed per table to replay a frozen schedule.
     trace_all additionally returns offers (T, 42, 8, 15) before selection.
     compact removes padding before scoring frozen states, without changing stored observations.
@@ -128,7 +130,7 @@ def _run_tables(
     import torch
 
     pools = torch.zeros(T, SEATS, ROUNDS * PACK, dtype=torch.int16, device=device)
-    log = {k: [] for k in ("pool", "pack", "pack_number", "pick_number", "action", "logits")}
+    log = {k: [] for k in (*DRAFT_INPUTS, "action", "logits", "old_logp")}
     offers = []
     frozen = opening is not None
     if frozen:
@@ -193,6 +195,9 @@ def _run_tables(
                     log["logits"].append(l0 / temp)
                 probs = torch.softmax(logits[:, 1:].reshape(T * (SEATS - 1), -1), 1).cpu()
                 choice = torch.multinomial(probs, 1, generator=gen).squeeze(1).to(device).reshape(T, SEATS - 1)
+            if frozen and not seat0_greedy:
+                sampled = log["logits"][-1]
+                log["old_logp"].append(sampled.log_softmax(-1).gather(1, choice0[:, None]).squeeze(1))
             choice = torch.cat([choice0[:, None], choice], 1)  # (T, 8) card ids
             if trace_all:
                 offers.append(cur)

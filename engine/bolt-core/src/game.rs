@@ -4518,8 +4518,8 @@ impl Game {
             Effect::Reanimate(n) => {
                 if let Some(id) = Game::slot_object(item, legal, n) {
                     if self.obj(id).zone == Zone::Graveyard {
-                        self.move_to(id, Zone::Battlefield);
                         self.obj_mut(id).controller = item.controller;
+                        self.move_to(id, Zone::Battlefield);
                     }
                 }
             }
@@ -4609,8 +4609,8 @@ impl Game {
                     })
                     .collect();
                 for c in cards {
-                    self.move_to(c, Zone::Battlefield);
                     self.obj_mut(c).controller = item.controller;
+                    self.move_to(c, Zone::Battlefield);
                 }
             }
             Effect::DoubleCountersSelf => {

@@ -54,20 +54,46 @@ class DraftTransformer(nn.Module):
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d)
         self.head = nn.Linear(d, 1)
+        self.residual = None
+
+    def configure_updates(self, capacity):
+        """The released weights are unchanged unless an explicit residual experiment is selected."""
+        self.requires_grad_(capacity == "full")
+        if capacity == "full":
+            return
+        if self.residual is None:
+            self.residual = nn.Linear(
+                self.head.in_features, 1, bias=False, device=self.head.weight.device, dtype=self.head.weight.dtype
+            )
+            nn.init.zeros_(self.residual.weight)
+        self.residual.requires_grad_(True)
+        if capacity == "last-block":
+            self.encoder.layers[-1].requires_grad_(True)
+
+    def score_features(self, features, pack):
+        logits = self.head(features)
+        if self.residual is not None:
+            logits = logits + self.residual(features)
+        return to_vocab(logits.squeeze(-1), pack, self.n_cards)
 
     def forward(self, pool, pack, pack_number, pick_number):
+        return self.score_features(*self.padded_features(pool, pack, pack_number, pick_number))
+
+    def padded_features(self, pool, pack, pack_number, pick_number):
         b = pool.shape[0]
         pos = self.pos(pack_number.long() * 14 + pick_number.long())[:, None] + self.kind.weight[0]
         pool_t = self.card(pool.long()) + self.kind.weight[1]
         pack_t = self.card(pack.long()) + self.kind.weight[2]
         x = torch.cat([pos, pool_t, pack_t], 1)
         pad = torch.cat([torch.zeros(b, 1, dtype=torch.bool, device=pool.device), pool == 0, pack == 0], 1)
-        h = self.norm(self.encoder(x, src_key_padding_mask=pad))
-        logits = self.head(h[:, 1 + pool.shape[1] :]).squeeze(-1)
-        return to_vocab(logits, pack, self.n_cards)
+        h = self.encoder(x, src_key_padding_mask=pad)
+        return self.norm(h[:, 1 + pool.shape[1] :]), pack
 
     def packed_scores(self, cards, pack_number, pick_number):
         """Score a round-width batch of nonzero pool cards followed by offered cards."""
+        return self.score_features(*self.packed_features(cards, pack_number, pick_number))
+
+    def packed_features(self, cards, pack_number, pick_number):
         positions = pack_number.long() * 14 + pick_number.long()
         in_pack = torch.arange(cards.shape[1], device=cards.device) >= positions[:, None]
         tokens = self.card(cards.long()) + self.kind(in_pack.long() + 1)
@@ -75,8 +101,7 @@ class DraftTransformer(nn.Module):
         h = self.encoder(torch.cat([position, tokens], 1))
         # Only the last 14 tokens can be offered cards. Earlier pool tokens still contribute to attention.
         pack = cards[:, -14:].masked_fill(~in_pack[:, -14:], 0)
-        logits = self.head(self.norm(h[:, -14:])).squeeze(-1)
-        return to_vocab(logits, pack, self.n_cards)
+        return self.norm(h[:, -14:]), pack
 
 
 MODELS = {"mlp": PoolMLP, "transformer": DraftTransformer}
