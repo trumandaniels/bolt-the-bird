@@ -4,9 +4,22 @@ import numpy as np
 import torch
 from conftest import RandomDrafter
 
+# isort: split
 from bolt.models import DraftTransformer, to_vocab
+
+# isort: split
 from bolt.rl import draft_sequence, learn_draft
-from bolt.sim import PACK, PASSING, ROUNDS, SEATS, compact_pack, pools_to_counts, run_tables
+from bolt.sim import (
+    PACK,
+    PASSING,
+    ROUNDS,
+    SEATS,
+    compact_pack,
+    late_replay_boundary,
+    pools_to_counts,
+    replay_late,
+    run_tables,
+)
 
 N = 30
 
@@ -154,6 +167,42 @@ def test_skip_forced_duplicate_picks_preserves_frozen_sampled_replay():
     lp = replay["logits"].unflatten(0, (2, 42)).flip(0).flatten(0, 1).log_softmax(-1)
     torch.testing.assert_close(lp, log["logits"].log_softmax(-1), rtol=0, atol=0)
     assert skipped[1].eq(2).all()  # all 42 picks for every seat, one copy at a time
+
+
+def test_final_round_pick_seven_cannot_wheel_but_pick_six_can():
+    packs = np.broadcast_to(one_pack(), (2, ROUNDS, SEATS, PACK + 1)).copy()
+
+    def low(pool, pack, *_):
+        return to_vocab(-1000.0 * pack, pack, N)
+
+    def draft(prefix=None):
+        return run_tables(
+            None, 2, low, low, "cpu", None, seat0_greedy=True, opening=packs, table_seeds=[15, 15],
+            trace_all=True, compact=True, forced_prefix=prefix,
+        )  # fmt: skip
+
+    _, baseline = draft()
+    original = baseline["offers"][0, :, 0]
+    picked = baseline["action"][:42]
+    threshold = late_replay_boundary()
+    assert threshold == 34  # pack 3, pick 7 (one-based)
+    for step in (threshold - 1, threshold):
+        valid = original[step][original[step] > 0].long() - 1
+        alternatives = [int(valid.min()), int(valid.max())]
+        prefix = torch.full((2, 42), -1)
+        prefix[:, :step] = picked[:step]
+        prefix[:, step] = torch.tensor(alternatives)
+        pools, replay = draft(prefix)
+        offers = replay["offers"][:, :, 0]
+        assert torch.equal(offers[0, : step + 1], offers[1, : step + 1])
+        if step == threshold - 1:
+            assert not torch.equal(offers[0, -1], offers[1, -1])
+        else:
+            assert torch.equal(offers[0], offers[1])
+            decoy = picked.clone()
+            decoy[step:] = -1  # Later human selections are never consulted.
+            replayed = replay_late(low, original, decoy, step, alternatives)
+            torch.testing.assert_close(replayed[:, 0], pools[:, 0].long(), rtol=0, atol=0)
 
 
 def test_recurrent_scores_replay_across_rounds_and_forced_picks():

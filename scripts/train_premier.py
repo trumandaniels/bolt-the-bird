@@ -84,6 +84,7 @@ def collect_update(
     critic=None,
     tables=None,
     after_collection=None,
+    fidelity=None,
 ):
     import torch
 
@@ -123,9 +124,15 @@ def collect_update(
         for table, row in zip(tables, counts, strict=True)
         for leg in paired_legs(table, deck_ids(row), field, both_starts=False)
     ]
-    game_stats = {}
-    rows = phase("games", play_legs, jobs, play, stats=game_stats, fail_on_error=True)
-    kept, rewards, outcomes = training_rewards(rows, tables)
+    game_stats, fidelity_report, rows = {}, None, None
+    if fidelity is None:
+        rows = phase("games", play_legs, jobs, play, stats=game_stats, fail_on_error=True)
+        kept, rewards, outcomes = training_rewards(rows, tables)
+    else:
+        kept, rewards, outcomes, fidelity_report = phase(
+            "games", sampled_training_returns, tables, jobs, model, log, play, fidelity,
+            keyed_seed(args.seed, "fidelity", iteration), game_stats,
+        )  # fmt: skip
     if after_collection is not None:
         after_collection(pools, tables, counts, rows)
     learner = None
@@ -156,6 +163,7 @@ def collect_update(
         "trained_tables": len(kept) if len(kept) >= 2 else 0,
         "excluded_tables": len(tables) - len(kept),
         "game_stats": game_stats,
+        "fidelity": fidelity_report,
         "win_rate": float(rewards.mean()) if len(rewards) else None,
     }
 
@@ -342,6 +350,49 @@ def factorial_effects(rows, tables):
     return comparisons
 
 
+def sampled_training_returns(tables, legs, model, log, play, settings, seed, game_stats):
+    import torch
+
+    from bolt import rl
+
+    scorer, pilot_index, mode = settings
+    n = len(tables)
+    keys = {t["id"]: i for i, t in enumerate(tables)}
+    began = monotonic()
+    games = [leg["jobs"][0] for leg in legs]
+    counts = [np.stack([np.bincount(game[s], minlength=scorer.config["n_cards"]) for game in games]) for s in (0, 1)]
+    first = torch.tensor([game[3] for game in games])
+    sign = torch.tensor([1 - 2 * leg["seat"] for leg in legs])
+    with torch.no_grad():
+        logits = scorer(*(torch.as_tensor(v) for v in counts), first, pilot_index)
+        prediction = (sign * logits).sigmoid().numpy()
+    ixs = np.array([keys[leg["table"]] for leg in legs])
+    predicted = np.bincount(ixs, weights=prediction, minlength=n) / np.bincount(ixs, minlength=n)
+    overhead = monotonic() - began
+    included = np.zeros(n, dtype=bool)
+    included[np.random.default_rng(seed).permutation(n)[: (n + 1) // 2]] = True
+    prob = float(included.mean())
+    selected_legs = legs if mode == "audit" else [leg for leg, i in zip(legs, ixs, strict=True) if included[i]]
+    began = monotonic()
+    rows = play_legs(selected_legs, play, stats=game_stats, fail_on_error=True)
+    seconds = monotonic() - began
+    kept, decisive, outcomes = training_rewards(rows, tables)
+    observed = np.full(n, np.nan)
+    observed[kept] = decisive
+    report = {"strategy": mode, "prediction_seconds": overhead, "selected": np.flatnonzero(included).tolist(),
+              "probability": prob, "played_seconds": seconds}  # fmt: skip
+    if mode == "audit":
+        if len(kept) == n:
+            correction = rl.corrected_returns(predicted, observed, included, prob)
+            report.update(rl.fidelity_diagnostics(model, log, predicted, observed, included, correction, prob, seconds))
+        return kept, decisive, outcomes, report
+    if len(kept) != int(included.sum()):
+        # A capped sampled table is not an observed return. Do not silently turn it into a cheap label.
+        return [], np.empty(0), outcomes, report | {"incomplete": True}
+    corrected = rl.corrected_returns(predicted, observed, included, prob)
+    return list(range(n)), corrected, outcomes, report | {"corrected_mean": float(corrected.mean())}
+
+
 def paired_arms(tables, field, decks, play, *, identity, cache):
     legs = [
         leg
@@ -424,6 +475,88 @@ def fit_builder_preferences(builder, opt, data, args):
         opt.step()
         builder.model.eval()
     return report
+
+
+def branch_update(frozen, iteration, actor, neighbors, cards, judge, builder, play, pilot, cache, opt, args):
+    import torch
+
+    from bolt import rl, sim
+
+    start = monotonic()
+    seed = keyed_seed(args.seed, "branch", iteration)
+    ids = [f"branch-{iteration}-{i}" for i in range(args.branch_scan)]
+    if args.branch_mode == "late":
+        rng = np.random.default_rng(seed)
+        source = frozen.histories("train", args.branch_scan, limit=args.branch_scan, rng=rng)
+        history_ids, offers, actions = next(source)
+        offers, actions = torch.as_tensor(offers), torch.as_tensor(actions)
+        lower, upper = sim.late_replay_boundary(), POSITIONS - 1
+    else:
+        training = frozen.training_tables(args.seed, ids, args.train_games)
+        _, log = draft_pools(frozen, "train", training, actor, neighbors, greedy=True, compact=True)
+        offers, actions = log["pack"].reshape(len(training), POSITIONS, -1), log["action"].reshape(len(training), -1)
+        history_ids = ids
+        # Prefixes in packs 1 and 2 admit multiple unopened sealed-round worlds with the same visible prefix.
+        lower, upper = 0, (ROUNDS - 1) * PACK
+    candidates = rl.branch_candidates(actor, offers, actions, lower, upper, args.branch_prefixes, seed)
+    targets, score_rows = [], []
+    game_attempts = 0
+    for ordinal, (kind, i, step, options, gap) in enumerate(candidates):
+        tables = frozen.training_tables(
+            seed, [f"branch-world-{iteration}-{ordinal}-{j}" for j in range(args.branch_worlds)], args.train_games
+        )
+        if args.branch_mode == "late":
+            branch = sim.replay_late(actor, offers[i], actions[i], step, options)
+            # Draft one continuation for each action; only the field schedule changes across worlds.
+            a_decks, b_decks = branch[0:1].expand(len(tables), -1, -1), branch[1:2].expand(len(tables), -1, -1)
+        else:
+            base = training[i]
+            r = step // PACK
+            tables = [
+                t
+                | {
+                    "packs": base["packs"][: r + 1] + t["packs"][r + 1 :],
+                    "draft_seed": base["seed"],
+                    "sources": sorted(set(base["sources"] + t["sources"])),
+                }
+                for t in tables
+            ]
+            prefix = torch.full((2 * len(tables), POSITIONS), -1, dtype=torch.long)
+            prefix[:, :step] = actions[i, :step]
+            prefix[: len(tables), step], prefix[len(tables) :, step] = options
+            forks, replay = draft_pools(
+                frozen, "train", tables * 2, actor, neighbors, greedy=True, compact=True, forced_prefix=prefix
+            )
+            witnessed = replay["pack"].reshape(len(prefix), POSITIONS, -1)[:, : step + 1]
+            if not torch.equal(witnessed, offers[i, None, : step + 1].expand_as(witnessed)):
+                raise ValueError("simulated branch did not preserve the visible prefix")
+            a_decks, b_decks = forks.chunk(2, dim=0)
+        if builder is None:
+            left, right = build_pool_decks(a_decks, judge, cards), build_pool_decks(b_decks, judge, cards)
+        else:
+            left, right = builder(a_decks, tables), builder(b_decks, tables)
+        different = np.flatnonzero((left != right).any(1))
+        bounds_by_world = np.zeros((len(tables), 2))
+        if len(different):
+            panel = [tables[j] for j in different]
+            paired, stats = paired_arms(
+                panel, frozen.field("train"), {"a": left[different], "b": right[different]},
+                play, identity=pilot, cache=cache,
+            )  # fmt: skip
+            effect = score(paired["a"], paired["b"], panel)
+            bounds_by_world[different] = [effect["table_effects"][t["id"]] for t in panel]
+            game_attempts += stats["played_attempts"]
+        lo, hi = bounds_by_world.mean(0)
+        targets.append(lo if lo > 0 else hi if hi < 0 else 0.0)
+        score_rows.append({
+            "source": str(history_ids[i]), "step": step, "kind": kind, "margin": gap, "actions": options,
+            "gain_bounds": [lo, hi], "world_effects": bounds_by_world.tolist(), "identical_decks": len(tables) - len(different),
+        })  # fmt: skip
+    loss = rl.learn_branch_preferences(
+        actor, opt, offers, actions, [row[1] for row in candidates], [row[2] for row in candidates],
+        [row[3] for row in candidates], targets, args.branch_weight,
+    )  # fmt: skip
+    return {"loss": loss, "pairs": score_rows, "played_attempts": game_attempts, "seconds": monotonic() - start}
 
 
 class PairBudgetReached(Exception):
@@ -726,6 +859,13 @@ def main():
     ap.add_argument("--pair-dev-deals", type=int, default=4)
     ap.add_argument("--builder-lr", type=float, default=3e-4)
     ap.add_argument("--builder-grad", type=float, default=1.0)
+    ap.add_argument("--branch-mode", choices=("late", "table"))
+    ap.add_argument("--branch-prefixes", type=int, default=4)
+    ap.add_argument("--branch-worlds", type=int, default=2)
+    ap.add_argument("--branch-scan", type=int, default=8)
+    ap.add_argument("--branch-weight", type=float, default=0.5)
+    ap.add_argument("--fidelity", choices=("audit", "train"))
+    ap.add_argument("--reward-scorer", type=Path)
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--budget-seconds", type=float, default=3600)
     ap.add_argument("--target", type=float, help="preselected development win-rate target in [0,1]")
@@ -767,6 +907,15 @@ def main():
     ):
         ap.error("use positive budgets and counts and at least two tables")
     reserves = (args.update_reserve_seconds, args.eval_reserve_seconds)
+    if bool(args.fidelity) != bool(args.reward_scorer):
+        ap.error("multi-fidelity experiments require a frozen --reward-scorer and --fidelity")
+    if sum(map(bool, (args.fidelity, args.branch_mode, args.pair_schedule, args.pair_compare))) > 1:
+        ap.error("screen changes to reward, branching, and update schedules independently")
+    if (
+        args.branch_mode
+        and min(args.branch_prefixes, args.branch_scan, args.branch_worlds - 1, args.branch_weight) <= 0
+    ):
+        ap.error("branching needs positive prefix and sample settings and at least two worlds")
     if not all(isfinite(n) for n in (args.budget_seconds, args.save_every)):
         ap.error("budgets must be finite")
     if args.pair_schedule or args.pair_compare:
@@ -901,6 +1050,23 @@ def train(args, start, meter):
             )
         },
     }
+    fidelity = None
+    if args.fidelity:
+        from bolt import builder_checkpoint, play_arena
+
+        scorer, scorer_id = builder_checkpoint.load(args.reward_scorer, "strength", cards, catalog)
+        if (
+            scorer_id["provenance"]["premier"] != frozen.manifest["id"]
+            or scorer_id["provenance"]["scope"] != "benchmark"
+        ):
+            raise ValueError("reward scorer must be trained on earlier outcomes from this freeze")
+        pilot_id = scorer.config["pilots"].index(play_arena.fingerprint(pilot))
+        identity["fidelity"] = {"mode": args.fidelity, "scorer": scorer_id, "pilot_index": pilot_id}
+        fidelity = scorer, pilot_id, args.fidelity
+    if args.branch_mode:
+        identity["branch"] = {k: getattr(args, k) for k in (
+            "branch_mode", "branch_prefixes", "branch_scan", "branch_worlds", "branch_weight"
+        )}  # fmt: skip
     if args.pair_compare:
         compare_schedules(args, identity, frozen, model, cards, catalog, builder, neighbors, play, pilot)
         return
@@ -1048,7 +1214,13 @@ def train(args, start, meter):
                     phase,
                     builder=builder,
                     critic=critic,
+                    **({"fidelity": fidelity} if fidelity is not None else {}),
                 )
+                if args.branch_mode:
+                    with Cache(cache_path) as cache:
+                        entry["branch"] = branch_update(
+                            frozen, i + 1, model, neighbors, cards, judge, builder, play, pilot, cache, opt, args
+                        )
                 entry.update(development=None, elapsed_seconds=now(), update_seconds=now() - began, selected=False)
                 history.append(entry)
                 persist()

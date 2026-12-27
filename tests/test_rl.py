@@ -6,7 +6,9 @@ from bolt.judge import DeckJudge
 
 # isort: split
 from bolt.models import DraftTransformer
-from bolt.rl import history_targets, masked_kl, packed_draft_scorer
+
+# isort: split
+from bolt.rl import corrected_returns, history_targets, masked_kl, packed_draft_scorer
 
 INF = float("-inf")
 
@@ -68,6 +70,21 @@ def test_judge_win_rate_is_a_probability_and_ignores_pilot_skill():
     wr = judge.win_rate(decks)
     assert ((wr > 0) & (wr < 1)).all()
     assert wr[0] == wr[2]  # same deck, same score: skill is held fixed inside win_rate
+
+
+def test_known_inclusion_correction_is_unclipped_and_has_the_played_mean():
+    from itertools import combinations
+
+    predicted = np.array([0.9, 0.2, 0.1, 0.4])
+    played = np.array([0.0, 1.0, 1.0, 1.0])
+    checks = []
+    for subset in combinations(range(4), 2):
+        mask = np.isin(np.arange(4), subset)
+        checks.append(corrected_returns(predicted, np.where(mask, played, np.nan), mask, 0.5))
+    table = np.stack(checks)
+    assert table.min() < 0 and table.max() > 1
+    np.testing.assert_allclose(table.mean(0), played, atol=1e-15)
+    assert table.mean(1).var() > 0  # a different inclusion set changes the batch estimate
 
 
 def test_wheel_returns_respect_copies_missing_pairs_and_round_boundaries():

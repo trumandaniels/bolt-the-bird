@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -126,7 +127,7 @@ def draft_sequence(model, offers, picks):
     """Score complete visible trajectories; the current selection is not part of its input."""
     pos = torch.arange(offers.shape[1], device=offers.device)
     before = pos[None, :] < pos[:, None]
-    pools = (picks[:, None, :] + 1).masked_fill(~before, 0)
+    pools = (picks[:, None, :].long() + 1).masked_fill(~before, 0)
     pn = (pos // PACK).expand_as(picks)
     pk = (pos % PACK).expand_as(picks)
     inputs = tuple(x.flatten(0, 1) for x in (pools, offers, pn, pk))
@@ -137,6 +138,100 @@ def draft_sequence(model, offers, picks):
         memory = model.state_memory(*inputs)
     logits = model(*inputs, memory=memory)
     return logits.reshape(*picks.shape, model.n_cards), pools, memory
+
+
+def branch_candidates(model, offers, picks, start, stop, size, seed):
+    """A predeclared mixture of close top-two decisions and uniform legal controls."""
+    with torch.no_grad():
+        logits, _, _ = draft_sequence(model, offers, picks)
+    top, actions = logits[:, start:stop].topk(2, dim=-1)
+    margins = (top[..., 0] - top[..., 1]).flatten()
+    eligible = margins.isfinite().nonzero(as_tuple=True)[0]
+    size = min(size, len(eligible))
+    ranked = eligible[margins[eligible].argsort(stable=True)]
+    near, rest = ranked[: size // 2], ranked[size // 2 :]
+    gen = torch.Generator().manual_seed(seed)
+    random_rows = rest[torch.randperm(len(rest), generator=gen)[: size - len(near)]]
+    return [
+        (label, i, j + start, actions[i, j].tolist(), float(margins[row]))
+        for label, subset in (("close", near), ("random", random_rows))
+        for row in subset.tolist()
+        for i, j in [divmod(row, stop - start)]
+    ]
+
+
+def learn_branch_preferences(model, opt, offers, picks, indexes, steps, actions, gains, weight):
+    if not len(gains) or not np.any(gains):
+        return None
+    logits, _, _ = draft_sequence(model, offers, picks)
+    values = logits[indexes, steps].gather(1, torch.as_tensor(actions))
+    evidence = torch.as_tensor(gains, dtype=values.dtype)
+    # A paired margin is a soft probability, not a hard winner from one decisive game.
+    loss = (
+        torch.nn.functional.binary_cross_entropy_with_logits(
+            values[:, 0] - values[:, 1], (1 + evidence) / 2, weight=evidence.abs(), reduction="sum"
+        )
+        / evidence.abs().sum()
+    )
+    opt.zero_grad(set_to_none=True)
+    (weight * loss).backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+    opt.step()
+    return float(loss.detach())
+
+
+def corrected_returns(prediction, played, included, inclusion):
+    """Known random inclusion estimate; unobserved outcomes never enter the calculation."""
+    prediction, played, included = (
+        np.asarray(prediction, dtype=float),
+        np.asarray(played),
+        np.asarray(included, dtype=bool),
+    )
+    probability = np.broadcast_to(inclusion, prediction.shape)
+    if (
+        prediction.shape != played.shape or included.shape != prediction.shape
+        or not np.isfinite(prediction).all() or not np.isfinite(played[included]).all()
+        or not ((probability > 0) & (probability <= 1)).all()
+    ):  # fmt: skip
+        raise ValueError("invalid predictions, observed outcomes, or inclusion probabilities")
+    adjusted = prediction.copy()
+    adjusted[included] += (played[included] - prediction[included]) / probability[included]
+    return adjusted
+
+
+def fidelity_diagnostics(model, log, predictions, returns, sampled, correction, probability, seconds):
+    """One score-function gradient probe with a common baseline, not a clipped PPO claim."""
+    n = len(returns)
+    pos = len(log["action"]) // n
+    pack = log["pack"].reshape(n, pos, -1)
+    picks = log["action"].reshape(n, pos)
+    logits, _, _ = draft_sequence(model, pack, picks)
+    lp = logits.log_softmax(-1).gather(-1, picks.long()[..., None]).squeeze(-1).mean(-1)
+    gradients = []
+    weight = model.head.weight if model.head.weight.requires_grad else model.residual.weight
+    for value in (returns, predictions, correction):
+        adv = torch.as_tensor(value - predictions.mean(), dtype=lp.dtype)
+        (grad,) = torch.autograd.grad((adv * lp).mean(), (weight,), retain_graph=len(gradients) < 2)
+        gradients.append(grad.detach().flatten().numpy())
+    full, cheap, adjusted = gradients
+
+    def correlation(a, b):
+        return float(np.corrcoef(a, b)[0, 1]) if np.std(a) > 0 and np.std(b) > 0 else None
+
+    return {
+        "kept": int(sampled.sum()),
+        "probability": probability,
+        "prediction_correlation": correlation(predictions, returns),
+        "played_mean": float(returns.mean()),
+        "corrected_mean": float(correction.mean()),
+        "gradient_prediction_correlation": correlation(full, cheap),
+        "gradient_corrected_correlation": correlation(full, adjusted),
+        "gradient_squared_error": float(np.sum((adjusted - full) ** 2)),
+        "conditional_reward_mean_variance_bound": float(
+            ((1 - probability) / probability * np.sum((returns - predictions) ** 2)) / (n * (n - 1))
+        ),
+        "played_batch_seconds": seconds,
+    }
 
 
 def history_targets(task, offers, picks, n_cards, *, pools=None, decks=None, labeled=None, horizon=3):

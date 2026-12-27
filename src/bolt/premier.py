@@ -339,7 +339,10 @@ def variance_components(wins, *, draft_seconds, game_seconds, draws=2000, seed=0
     }
 
 
-def draft_pools(frozen, split, tables, model, neighbors, *, greedy, trace_all=False, compact=False, skip_forced=False):
+def draft_pools(
+    frozen, split, tables, model, neighbors, *, greedy, trace_all=False, compact=False, skip_forced=False,
+    forced_prefix=None,
+):  # fmt: skip
     from .sim import run_tables
 
     return run_tables(
@@ -351,10 +354,11 @@ def draft_pools(frozen, split, tables, model, neighbors, *, greedy, trace_all=Fa
         None,
         seat0_greedy=greedy,
         opening=frozen.packs(split)[np.asarray([table["packs"] for table in tables])],
-        table_seeds=[table["seed"] for table in tables],
+        table_seeds=[table.get("draft_seed", table["seed"]) for table in tables],
         trace_all=trace_all,
         compact=compact,
         skip_forced=skip_forced,
+        forced_prefix=forced_prefix,
     )
 
 

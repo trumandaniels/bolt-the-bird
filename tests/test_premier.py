@@ -33,6 +33,8 @@ from bolt.premier_data import freeze, read_frozen, schedule_tables
 
 # isort: split
 from bolt.models import DraftTransformer
+
+# isort: split
 from bolt.premier import Cache, EngineGameError, paired_legs, play_legs, score
 
 CARDS = ("Alpha, the First", "Beta")
@@ -497,6 +499,78 @@ def test_all_forced_adam_update_keeps_momentum_and_resumes(tmp_path):
     rl.learn_draft(resumed, ref, resumed_opt, forced, reward, args, seed=16)
     torch.testing.assert_close(resumed.state_dict(), policy.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(resumed_opt.state_dict()["state"], opt.state_dict()["state"], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ("late", "table"))
+def test_branch_batch_zero_difference_never_pays_for_identical_decks(cards, mode):
+    from bolt import sim
+
+    torch.manual_seed(7)
+    model = DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    model.configure_history("prefix", width=4)
+    sources = np.tile(np.r_[np.arange(1, 15), 0], (24, 1))
+    opener = np.arange(24).reshape(3, 8)
+    pools, log = sim.run_tables(
+        None, 1, model, model, "cpu", None, seat0_greedy=True, opening=sources[opener][None], table_seeds=[11]
+    )
+    offers = log["pack"].reshape(1, 42, -1).numpy()
+    picks = (pools[:, 0] - 1).numpy()
+
+    def histories(split, batch, *, rng, limit):
+        assert split == "train"
+        yield ["source"], offers, picks
+
+    def training(seed, ids, deals):
+        return [
+            {"id": name, "seed": 11, "deals": ["test"], "sources": [name], "packs": opener.tolist()} for name in ids
+        ]
+
+    def identical_builds(picks, tables):
+        return np.tile([40, *([0] * (cards.n - 1))], (len(tables), 1))
+
+    def no_games(jobs):
+        pytest.fail("identical branch decks must not play")
+
+    frozen = SimpleNamespace(histories=histories, training_tables=training, packs=lambda split: sources)
+    args = SimpleNamespace(
+        seed=1, branch_mode=mode, branch_scan=2, train_games=1, branch_prefixes=2, branch_worlds=2, branch_weight=1
+    )
+    report = trainer.branch_update(
+        frozen, 1, model, model, cards, None, identical_builds, no_games, {}, None, None, args
+    )
+    assert report["played_attempts"] == 0
+    assert {r["kind"] for r in report["pairs"]} == {"close", "random"}
+    assert all(row["gain_bounds"] == [0, 0] and row["identical_decks"] == 2 for row in report["pairs"])
+
+
+@pytest.mark.parametrize("mode", ("audit", "train"))
+def test_sampled_reward_keeps_ppo_audits_fully_played_and_refuses_caps(mode):
+    from bolt import deck_strength
+
+    torch.manual_seed(7)
+    actor = DraftTransformer(2, d=8, layers=1, heads=2).eval()
+    scorer = deck_strength.DeckStrength(2, ["fixture"]).eval()
+    tables = [{"id": str(i), "seed": i, "sources": [str(i)], "deals": ["deck"]} for i in range(4)]
+    field = {"deck": (0,) * 40}
+    legs = [leg for t in tables for leg in paired_legs(t, (1,) * 40, field, both_starts=False)]
+    log = {"pack": torch.tensor([[1, 2]] * 8), "action": torch.tensor([0, 1, 0, 0, 1, 1, 1, 0])}
+
+    def decisive(jobs):
+        return [{"result": f"p{first}"} for _, _, _, first, _ in jobs]
+
+    settings = scorer, 0, mode
+    stats = {}
+    kept, rewards, _, report = trainer.sampled_training_returns(tables, legs, actor, log, decisive, settings, 0, stats)
+    assert kept == [0, 1, 2, 3] and len(rewards) == 4 and report["probability"] == 0.5
+    if mode == "audit":
+        assert stats["played_attempts"] == 4
+        assert report["played_mean"] == rewards.mean() and np.isfinite(report["gradient_squared_error"])
+    else:
+        assert stats["played_attempts"] == 2
+        kept, _, _, report = trainer.sampled_training_returns(
+            tables, legs, actor, log, lambda jobs: [{"result": "turn_cap"} for _ in jobs], settings, 0, {}
+        )
+        assert not kept and report["incomplete"]
 
 
 def test_factorial_premier_distinguishes_pair_improvement_from_single_components():

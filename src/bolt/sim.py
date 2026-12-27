@@ -112,6 +112,7 @@ def run_tables(
     trace_all=False,
     compact=False,
     skip_forced=False,
+    forced_prefix=None,
 ):
     """Draft n_tables tables. seat0/others: models with the draft-model signature.
 
@@ -123,11 +124,12 @@ def run_tables(
     trace_all additionally returns offers (T, 42, 8, 15) before selection.
     compact removes padding before scoring frozen states, without changing stored observations.
     skip_forced avoids scoring frozen single-choice rows and stores canonical singleton logits.
+    forced_prefix overrides seat zero's specified picks with zero-based card IDs, -1 elsewhere.
     """
     import torch
 
-    if skip_forced and opening is None:
-        raise ValueError("skipping forced picks requires a frozen schedule")
+    if opening is None and (skip_forced or forced_prefix is not None):
+        raise ValueError("skipping forced picks or branching requires a frozen schedule")
     with torch.no_grad():
         return _run_tables(
             packs,
@@ -143,18 +145,24 @@ def run_tables(
             trace_all,
             compact,
             skip_forced,
+            forced_prefix,
         )
 
 
 def _run_tables(
-    packs, T, seat0, others, device, gen, seat0_greedy, temp, opening, table_seeds, trace_all, compact, skip_forced
-):
+    packs, T, seat0, others, device, gen, seat0_greedy, temp, opening, table_seeds, trace_all, compact, skip_forced,
+    forced_prefix,
+):  # fmt: skip
     import torch
 
     pools = torch.zeros(T, SEATS, ROUNDS * PACK, dtype=torch.int16, device=device)
     actor, neighbors = DraftSeat(seat0), DraftSeat(others)
     log = {k: [] for k in (*DRAFT_INPUTS, "action", "logits", "old_logp")}
     offers = []
+    if forced_prefix is not None:
+        forced_prefix = torch.as_tensor(forced_prefix, device=device, dtype=torch.long)
+        if forced_prefix.shape != (T, ROUNDS * PACK) or (forced_prefix < -1).any():
+            raise ValueError("forced picks must match complete table rows")
     frozen = opening is not None
     if frozen:
         opening = torch.as_tensor(opening, device=device)
@@ -218,6 +226,9 @@ def _run_tables(
                     log["logits"].append(l0 / temp)
                 probs = torch.softmax(logits[:, 1:].reshape(T * (SEATS - 1), -1), 1).cpu()
                 choice = torch.multinomial(probs, 1, generator=gen).squeeze(1).to(device).reshape(T, SEATS - 1)
+            if forced_prefix is not None:
+                action = forced_prefix[:, pos]
+                choice0 = torch.where(action >= 0, action, choice0)
             if frozen and not seat0_greedy:
                 sampled = log["logits"][-1]
                 log["old_logp"].append(sampled.log_softmax(-1).gather(1, choice0[:, None]).squeeze(1))
@@ -252,6 +263,43 @@ def _run_tables(
     if trace_all:
         log["offers"] = torch.stack(offers, 1)
     return pools, log
+
+
+def late_replay_boundary(pack=PACK, passing=PASSING, seats=SEATS):
+    """Zero-based first decision with fewer remaining passes than seats in the final round."""
+    return len(passing) * pack - seats
+
+
+def replay_late(model, packs, picked, step, alternatives):
+    """Use historical offers only: each branch recomputes its own continuation picks and state."""
+    import torch
+
+    if not late_replay_boundary() <= step < ROUNDS * PACK - 1 or len(packs) != ROUNDS * PACK:
+        raise ValueError("historical continuation is safe only after the last possible wheel")
+    offers = torch.as_tensor(packs)
+    choices = torch.as_tensor(picked)
+    options = torch.as_tensor(alternatives)
+    if len(options) != 2 or options[0] == options[1]:
+        raise ValueError("expected two distinct alternatives")
+    pool = torch.zeros((2, ROUNDS * PACK), dtype=torch.long)
+    actor = DraftSeat(model)
+    with torch.no_grad():
+        for t, offer in enumerate(offers):
+            r, p = divmod(t, PACK)
+            pn, pk = torch.full((2,), r), torch.full((2,), p)
+            offer = offer[None].expand(2, -1)
+            if t < step:
+                action = choices[t].expand(2)
+            elif t == step:
+                action = options
+            else:
+                forced, card = forced_picks(offer[:1])
+                action = (card.long() - 1).expand(2) if forced[0] else actor.scores(pool, offer, pn, pk).argmax(-1)
+            if not (offer == action[:, None] + 1).any(-1).all():
+                raise ValueError("counterfactual picks must be legal in the observed offer")
+            actor.advance(offer, action, pn, pk)
+            pool[:, t] = action + 1
+    return pool[:, None]
 
 
 def pools_to_counts(pools: torch.Tensor, n_cards: int) -> np.ndarray:
