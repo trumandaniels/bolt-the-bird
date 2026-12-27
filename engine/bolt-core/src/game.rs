@@ -2929,6 +2929,40 @@ impl Game {
         if !self.is_legal(action) {
             return Err(RulesError::Illegal(action));
         }
+        self.apply_validated(action)
+    }
+
+    /// Choose from a fresh legal list. The selector cannot mutate the game before application.
+    pub(crate) fn apply_selected(
+        &mut self,
+        select: impl FnOnce(&Self, &[Action]) -> Action,
+    ) -> Result<Vec<Event>, RulesError> {
+        if self.is_over() {
+            return Err(RulesError::GameOver);
+        }
+        let legal = self.legal_actions();
+        let action = select(self, &legal);
+        // Preserve the independent combat checks, which don't rebuild the legal list.
+        if !legal.contains(&action)
+            || (matches!(action, Action::Attack(_) | Action::Block { .. }) && !self.is_legal(action))
+        {
+            return Err(RulesError::Illegal(action));
+        }
+        self.apply_validated(action)
+    }
+
+    /// Ordinary priority always permits passing, even with a legal spell or ability.
+    pub(crate) fn apply_priority_pass(&mut self) -> Result<Vec<Event>, RulesError> {
+        if self.is_over() {
+            return Err(RulesError::GameOver);
+        }
+        if !matches!(self.pending, Pending::Priority(_)) {
+            return Err(RulesError::Illegal(Action::PassPriority));
+        }
+        self.apply_validated(Action::PassPriority)
+    }
+
+    fn apply_validated(&mut self, action: Action) -> Result<Vec<Event>, RulesError> {
         self.work = 0;
         // In a free-cast window, casting works as it does with priority.
         let pending = match (self.pending, action) {
@@ -4484,8 +4518,8 @@ impl Game {
             Effect::Reanimate(n) => {
                 if let Some(id) = Game::slot_object(item, legal, n) {
                     if self.obj(id).zone == Zone::Graveyard {
-                        self.move_to(id, Zone::Battlefield);
                         self.obj_mut(id).controller = item.controller;
+                        self.move_to(id, Zone::Battlefield);
                     }
                 }
             }
@@ -4575,8 +4609,8 @@ impl Game {
                     })
                     .collect();
                 for c in cards {
-                    self.move_to(c, Zone::Battlefield);
                     self.obj_mut(c).controller = item.controller;
+                    self.move_to(c, Zone::Battlefield);
                 }
             }
             Effect::DoubleCountersSelf => {

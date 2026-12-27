@@ -80,11 +80,19 @@ fn cast_value(g: &Game, a: Action) -> Option<u32> {
     Some(mana_value(g, c) + extra)
 }
 
+fn main_priority(g: &Game, p: PlayerId) -> bool {
+    g.active == p && matches!(g.step, Step::Main1 | Step::Main2) && g.items.is_empty()
+}
+
+/// Whether the baseline passes regardless of what else is legal.
+pub(crate) fn automatic_priority_pass(g: &Game) -> bool {
+    matches!(g.pending, Pending::Priority(p) if !main_priority(g, p))
+}
+
 /// In your own main phase: play a land, then the biggest spell, then a loyalty ability. Pass
 /// everywhere else.
 fn priority(g: &Game, p: PlayerId, legal: &[Action]) -> Option<Action> {
-    let main = g.active == p && matches!(g.step, Step::Main1 | Step::Main2) && g.items.is_empty();
-    if !main {
+    if !main_priority(g, p) {
         return Some(Action::PassPriority);
     }
     if let Some(&land) = legal.iter().find(|a| matches!(a, Action::PlayLand(_))) {
