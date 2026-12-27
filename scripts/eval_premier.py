@@ -201,7 +201,25 @@ def compare(a):
         raise ValueError("frozen card order differs from builder catalog")
     if a.fixture and frozen.manifest["scope"] != "fixture":
         raise ValueError("--fixture requires a fixture manifest")
-    models = load_released(a, cards)
+    if a.development_pair:
+        reference, arms = "control", ("control", "candidate")
+        neighbor = "alternate_neighbors" if a.contested_neighbors else "human_model"
+        models = {
+            role: load_draft_weights(path, cards.n, names=cards.names)
+            for role, path in zip(arms, a.development_pair, strict=True)
+        }
+        models[neighbor] = load_draft_weights(
+            a.contested_neighbors or a.human, cards.n, names=cards.names,
+            expected=None if a.contested_neighbors else RELEASED["human_model"],
+        )  # fmt: skip
+        if a.contested_neighbors and models[neighbor][1]["sha256"] == RELEASED["human_model"]:
+            raise ValueError("alternate neighbors must differ from the released neighbors")
+        models["judge_b"] = load_draft_weights(a.judge, cards.n, expected=RELEASED["judge_b"], judge=True)
+        scope = "fixture-development-screen" if a.fixture else "development-screen"
+    else:
+        reference, neighbor, arms = SERVICE, "human_model", (SERVICE, "human_model", "bot_ppo_scratch")
+        models = load_released(a, cards)
+        scope = frozen.manifest["scope"]
     field, tables = frozen.field("val"), frozen.panel("val")
     if a.fixture and len(tables) != 2:
         raise ValueError("fixture panel must have exactly two tables")
@@ -213,10 +231,10 @@ def compare(a):
     identity = {
         "manifest": frozen.manifest["id"],
         "roles": {
-            "seat0": [k for k in models if k != "judge_b"],
-            "neighbors": "human_model",
+            "seat0": [role for role in models if role in arms],
+            "neighbors": neighbor,
             "builder_judge": "judge_b",
-            "evaluation_baseline": SERVICE,
+            "evaluation_baseline": reference,
             "kl_reference": None,
         },
         "weights": identities,
@@ -235,7 +253,7 @@ def compare(a):
         report = {
             "status": "running",
             "identity": identity,
-            "scope": frozen.manifest["scope"],
+            "scope": scope,
             "low_cost_rules": a.pilot == "rules" and not a.fixture,
             "exposure": frozen.manifest["exposure"],
             "tables": len(tables),
@@ -250,13 +268,13 @@ def compare(a):
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     rows, decks = {}, {}
     with Cache(cache_path) as cache:
-        for role in (SERVICE, "human_model", "bot_ppo_scratch"):
+        for role in arms:
             arm_start = monotonic()
             records = draft_arm(
                 frozen,
                 tables,
                 models[role][0],
-                models["human_model"][0],
+                models[neighbor][0],
                 models["judge_b"][0],
                 cards,
                 cat,
@@ -265,7 +283,7 @@ def compare(a):
                     frozen.manifest["registry"],
                     draft_protocol,
                     identities[role],
-                    identities["human_model"],
+                    identities[neighbor],
                     identities["judge_b"],
                 ],
                 cache,
@@ -297,17 +315,19 @@ def compare(a):
             atomic_json(leg_path, rows[role])
             report["arms"][role] = {"draft_seconds": draft_seconds, "legs": len(rows[role])}
             atomic_json(report_path, report)
-        scoring = {role: score(legs, rows[SERVICE], tables) for role, legs in rows.items()}
-        finalists = [role for role, result in scoring.items() if result["development_gain_supported"]]
-        selected = SERVICE
-        if (
-            not a.fixture
-            and not a.low_cost
-            and a.pilot == "smart-1x2"
-            and finalists
-            and not any(s["engine_errors"] for s in scoring.values())
-        ):
-            selected = max(finalists, key=lambda k: scoring[k]["gain_bounds"][0])
+        scoring = {role: score(legs, rows[reference], tables) for role, legs in rows.items()}
+        if not a.development_pair:
+            finalists = [role for role, result in scoring.items() if result["development_gain_supported"]]
+            selected = reference
+            if (
+                not a.fixture
+                and not a.low_cost
+                and a.pilot == "smart-1x2"
+                and finalists
+                and not any(s["engine_errors"] for s in scoring.values())
+            ):
+                selected = max(finalists, key=lambda k: scoring[k]["gain_bounds"][0])
+            report["development_incumbent"] = selected
         if report["played_attempts"]:
             cost = report["game_seconds"] / report["played_attempts"]
             report["seconds_per_uncached_attempt"] = cost
@@ -325,9 +345,9 @@ def compare(a):
                 (
                     (role, i)
                     for role, arm in rows.items()
-                    if role != SERVICE
+                    if role != reference
                     for i, row in enumerate(arm)
-                    if row["attempts"][-1]["result"] != rows[SERVICE][i]["attempts"][-1]["result"]
+                    if row["attempts"][-1]["result"] != rows[reference][i]["attempts"][-1]["result"]
                 ),
                 None,
             )
@@ -336,7 +356,7 @@ def compare(a):
                 trace, _, _ = pilot_runner(
                     a.pilot, a.raw_pilot, workers=a.workers, max_moves=a.max_moves, max_turns=a.max_turns, trace=True
                 )
-                pair = [rows[name][i] for name in (SERVICE, role)]
+                pair = [rows[name][i] for name in (reference, role)]
                 original = [row["attempts"][-1] for row in pair]
                 traces = trace([row["jobs"][len(row["attempts"]) - 1] for row in pair])
                 replayed = all(
@@ -345,13 +365,13 @@ def compare(a):
                 )
                 atomic_json(
                     a.out / "replay.json",
-                    {"roles": [SERVICE, role], "matched": replayed, "legs": pair, "traces": traces},
+                    {"roles": [reference, role], "matched": replayed, "legs": pair, "traces": traces},
                 )
                 report["disagreement_replay_matched"] = replayed
                 if not replayed:
                     raise RuntimeError("Premier disagreement replay did not match the cached game")
     report["peak_tree_rss_mib"] = meter.stop()
-    report.update(status="complete", scores=scoring, development_incumbent=selected)
+    report.update(status="complete", scores=scoring)
     atomic_json(report_path, report)
     return report
 
@@ -848,21 +868,25 @@ def main():
     ap.add_argument("--draft-batch", type=int, default=4)
     ap.add_argument("--game-batch", type=int, default=32)
     ap.add_argument("--replay", action="store_true", help="replay and record the first played disagreement")
-    confirmation = ap.add_mutually_exclusive_group()
-    confirmation.add_argument(
+    comparison = ap.add_mutually_exclusive_group()
+    comparison.add_argument(
         "--seal-confirmation", type=Path, help="freeze a development-selected protocol to a new file"
     )
-    confirmation.add_argument("--run-confirmation", type=Path, help="run only the previously sealed confirmation")
-    confirmation.add_argument(
-        "--measure-serving", action="store_true", help="capture matched development HTTP evidence"
-    )
-    confirmation.add_argument("--measure-serving-arm", choices=("incumbent", "candidate"), help=argparse.SUPPRESS)
+    comparison.add_argument("--run-confirmation", type=Path, help="run only the previously sealed confirmation")
+    comparison.add_argument("--measure-serving", action="store_true", help="capture matched development HTTP evidence")
+    comparison.add_argument("--measure-serving-arm", choices=("incumbent", "candidate"), help=argparse.SUPPRESS)
+    comparison.add_argument(
+        "--development-pair", type=Path, nargs=2, metavar=("CONTROL", "CANDIDATE"),
+        help="compare two frozen drafter checkpoints on development only, with the greedy builder",
+    )  # fmt: skip
     ap.add_argument("--serving-seeds", type=int, nargs="+", default=[42, 43, 44, 45])
     ap.add_argument("--confirmation-spec", type=Path, help="frozen bundle, panel, readiness and serving budgets JSON")
     ap.add_argument(
         "--serving-evidence", type=Path, help="development replay and measurement report from --measure-serving"
     )
-    ap.add_argument("--contested-neighbors", type=Path, help="checkpoint for the matched contested-lane assessment")
+    ap.add_argument(
+        "--contested-neighbors", type=Path, help="alternate neighbors for a development pair or confirmation"
+    )
     add_weights(ap)
     add_pilot(ap)
     a = ap.parse_args()
@@ -897,7 +921,8 @@ def main():
             indent=2,
         )
     )
-    print(f"Development incumbent: {report['development_incumbent']}")
+    if not a.development_pair:
+        print(f"Development incumbent: {report['development_incumbent']}")
 
 
 if __name__ == "__main__":

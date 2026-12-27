@@ -570,6 +570,101 @@ def test_pairing_draw_retries_caps_and_cached_self_comparison(tmp_path):
     assert training_rewards(rows[:4], tables)[0] == [1]
 
 
+def test_frozen_development_pair_has_no_release_selection_and_refuses_a_changed_resume(tmp_path, monkeypatch):
+    import eval_premier as evaluation
+
+    tables = [
+        {"id": "t1", "seed": 11, "deals": ["field"], "sources": ["draft 1"]},
+        {"id": "t2", "seed": 17, "deals": ["field"], "sources": ["draft 2"]},
+    ]
+
+    def panel(split):
+        assert split == "val"
+        return tables
+
+    def field(split):
+        assert split == "val"
+        return {"field": (9,) * 40}
+
+    frozen = SimpleNamespace(
+        manifest={
+            "id": "fixed",
+            "scope": "fixture",
+            "cards": CARDS,
+            "registry": "fixed",
+            "exposure": {},
+            "arrays": {"val": {"sha256": "held-out"}},
+        },
+        panel=panel,
+        field=field,
+    )
+    monkeypatch.setattr(evaluation, "read_frozen", lambda *args, **kwargs: frozen)
+    monkeypatch.setattr(evaluation, "CardInfo", lambda: SimpleNamespace(names=CARDS, n=len(CARDS)))
+    monkeypatch.setattr(evaluation.Catalog, "engine", lambda: Catalog(CARDS, frozenset(CARDS)))
+    monkeypatch.setattr(evaluation, "draft_identity", lambda: {"split": "val"})
+    monkeypatch.setattr(
+        evaluation, "TreeMeter", lambda: SimpleNamespace(start=lambda: None, stop=lambda: 0, peak_mib=0)
+    )
+
+    def weights(path, n, *, expected=None, judge=False, names=None):
+        return path.stem, {"sha256": expected or path.read_text()}
+
+    def drafts(frozen, tables, policy, neighbors, *args, **kwargs):
+        assert neighbors == "human"
+        return {t["id"]: {"deck_counts": [40, 0] if policy == "control" else [0, 40]} for t in tables}
+
+    played = 0
+
+    def play(jobs):
+        nonlocal played
+        played += len(jobs)
+        # Only the candidate's card beats the field; the outcome follows its physical seat.
+        return [{"result": "p0" if (1 in a or (9 in a and 1 not in b)) else "p1", "turn": 5, "moves": 20}
+                for a, b, *_ in jobs]  # fmt: skip
+
+    monkeypatch.setattr(evaluation, "load_draft_weights", weights)
+    monkeypatch.setattr(evaluation, "draft_arm", drafts)
+    monkeypatch.setattr(evaluation, "pilot_runner", lambda *args, **kwargs: (play, {"pilot": "rules"}, {}))
+    control, candidate = tmp_path / "control.pt", tmp_path / "candidate.pt"
+    control.write_text("control weights")
+    candidate.write_text("candidate weights")
+    args = SimpleNamespace(
+        development_pair=(control, candidate), contested_neighbors=None, human=tmp_path / "human.pt",
+        judge=tmp_path / "judge.pt", fixture=True, low_cost=False, manifest=tmp_path / "manifest.json",
+        out=tmp_path / "paired", cache=None, replay=True, max_moves=40, max_turns=10,
+        pilot="rules", raw_pilot=None, threads=1, workers=0, draft_batch=1, game_batch=2,
+    )  # fmt: skip
+    report = evaluation.compare(args)
+    assert report["status"] == "complete" and report["scope"] == "fixture-development-screen"
+    assert report["scores"]["control"]["gain_bounds"] == [0.0, 0.0]
+    assert report["scores"]["candidate"]["gain_bounds"] == [1.0, 1.0]
+    assert "development_incumbent" not in report
+    replay = json.loads((args.out / "replay.json").read_text())
+    assert replay["matched"] and replay["roles"] == ["control", "candidate"]
+    original_attempts = played
+    assert evaluation.compare(args) == json.loads((args.out / "report.json").read_text())
+    assert played == original_attempts
+    candidate.write_text("changed checkpoint")
+    with pytest.raises(ValueError, match="incompatible benchmark resume"):
+        evaluation.compare(args)
+    args.contested_neighbors = tmp_path / "alternate.pt"
+    args.contested_neighbors.write_text(evaluation.RELEASED["human_model"])
+    with pytest.raises(ValueError, match="alternate neighbors must differ"):
+        evaluation.compare(args)
+    args.contested_neighbors = None
+
+    # The legacy mode retains an explicit released fallback even when a fixture arm wins.
+    args.development_pair = None
+    args.out = tmp_path / "released"
+    originals = {"human_model": "human", "bot_ppo": "control", "bot_ppo_scratch": "scratch", "judge_b": "judge"}
+    monkeypatch.setattr(
+        evaluation, "load_released", lambda *args: {r: (model, {"sha256": r}) for r, model in originals.items()}
+    )
+    released = evaluation.compare(args)
+    assert released["scope"] == "fixture" and released["development_incumbent"] == "bot_ppo"
+    assert released["scores"]["bot_ppo_scratch"]["gain_bounds"] == [1.0, 1.0]
+
+
 def test_premier_replays_paired_games_from_cache_across_chunk_sizes(tmp_path):
     be = pytest.importorskip("bolt_engine")
     plains, lions = map(be.index_of, ("Plains", "Savannah Lions"))
