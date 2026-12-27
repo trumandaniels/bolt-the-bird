@@ -7,9 +7,10 @@ from pathlib import Path
 import numpy as np
 from eval_premier import add_pilot, game_workers, pilot_runner, runtime
 
+# isort: split
 from bolt.builder_data import read_builder
 from bolt.cards import CardInfo
-from bolt.data import DATA, ROOT, split_of
+from bolt.data import DATA, split_of
 from bolt.play_arena import Catalog, fingerprint
 from bolt.premier import RELEASED, Cache, atomic_json
 from bolt.premier_data import file_digest, read_frozen
@@ -34,6 +35,7 @@ def final_pools(n_cards):
 def legacy(n):
     import torch
 
+    # isort: split
     from bolt.deckbuild import build_decks
     from bolt.judge import DeckJudge
 
@@ -131,8 +133,7 @@ def _ranker(a, cards, catalog, provenance, game):
 
 
 def collect(a, cards, catalog):
-    from bolt.builder_eval import outcome_batches, playable_mask
-    from bolt.deck_strength import write_outcomes
+    from bolt import builder_eval, deck_strength
 
     frozen, play, identity, _ = _game_setup(a, cards, catalog)
     data = read_builder(a.data, cards, catalog)
@@ -145,13 +146,13 @@ def collect(a, cards, catalog):
         dataset=data.manifest["id"], builder=builder, strength=strength, seed=a.seed, deals=a.deals, pool_limit=a.limit
     )
     with Cache(a.cache) as cache:
-        batches = outcome_batches(
+        batches = builder_eval.outcome_batches(
             data,
             a.split,
             frozen.field(a.split),
             model,
             cards,
-            allowed=playable_mask(cards, catalog),
+            allowed=builder_eval.playable_mask(cards, catalog),
             scorer=scorer,
             play=play,
             identity=identity,
@@ -162,14 +163,16 @@ def collect(a, cards, catalog):
             game_batch=a.game_batch,
             limit=a.limit,
         )
-        manifest = write_outcomes(a.out, cards, catalog, split=a.split, source=source, pilot=identity, batches=batches)
+        manifest = deck_strength.write_outcomes(
+            a.out, cards, catalog, split=a.split, source=source, pilot=identity, batches=batches
+        )
     return {key: manifest[key] for key in ("id", "split", "pilot_id", "outcomes")}
 
 
 def paired(a, cards, catalog):
     import torch
 
-    from bolt.builder_eval import paired_report, playable_mask
+    from bolt.builder_eval import builder_code_identity, paired_report, playable_mask
 
     frozen, play, identity, execution = _game_setup(a, cards, catalog)
     source = {"premier": frozen.manifest["id"], "scope": frozen.manifest["scope"]}
@@ -196,10 +199,7 @@ def paired(a, cards, catalog):
         "seed": a.seed,
         "refinement_steps": a.steps,
         "torch": str(torch.__version__),
-        "code": {
-            name: file_digest(ROOT / "src/bolt" / name)
-            for name in ("deck_builder.py", "builder_eval.py", "deck_strength.py")
-        },
+        "code": builder_code_identity(),
     }
     report_path = a.out / "report.json"
     if report_path.exists() and json.loads(report_path.read_text())["identity"] != provenance:

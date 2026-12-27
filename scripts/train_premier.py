@@ -14,6 +14,7 @@ import numpy as np
 # that use it. Engine-only workers then stay small enough that four fit the memory guard.
 from eval_premier import add_pilot, add_weights, draft_identity, game_workers, pilot_runner, released_paths, runtime
 
+# isort: split
 from bolt.cards import CardInfo
 from bolt.data import ROOT
 from bolt.play_arena import Catalog
@@ -43,6 +44,7 @@ def learn(model, ref, opt, log, reward, args, seed):
     """One clipped PPO update over the collected rows; returns the diagnostics averaged per step."""
     import torch
 
+    # isort: split
     from bolt.rl import masked_kl, packed_draft_scorer, ppo_loss
     from bolt.sim import forced_picks
 
@@ -122,7 +124,9 @@ def training_rewards(rows, tables):
     return indices, np.asarray([np.mean(wins[tables[i]["id"]]) for i in indices]), dict(outcomes)
 
 
-def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, play, args, phase, *, compact=True):
+def collect_update(
+    frozen, iteration, model, neighbors, ref, judge, cards, opt, play, args, phase, *, compact=True, builder=None
+):
     import torch
 
     tables = frozen.training_tables(
@@ -140,7 +144,11 @@ def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, 
         compact=compact,
         skip_forced=getattr(args, "skip_forced", False),
     )
-    counts = phase("build", build_pool_decks, pools, judge, cards)
+    counts = (
+        phase("build", build_pool_decks, pools, judge, cards)
+        if builder is None
+        else phase("build", builder, pools, tables)
+    )
     field = frozen.field("train")
     jobs = [
         leg
@@ -170,7 +178,19 @@ def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, 
 
 
 def evaluate_models(
-    frozen, model, baseline, neighbors, judge, cards, play, *, control=None, tables=None, cache=None, identity=None
+    frozen,
+    model,
+    baseline,
+    neighbors,
+    judge,
+    cards,
+    play,
+    *,
+    control=None,
+    tables=None,
+    cache=None,
+    identity=None,
+    builder=None,
 ):
     """Paired development score against the incumbent, whose decks are identical at every evaluation."""
     field = frozen.field("val")
@@ -179,13 +199,88 @@ def evaluate_models(
     for policy, fixed in ((model, None), (baseline, control)):
         if fixed is None:
             pools, _ = draft_pools(frozen, "val", tables, policy, neighbors, greedy=True, compact=True)
-            fixed = build_pool_decks(pools, judge, cards)
+            fixed = build_pool_decks(pools, judge, cards) if builder is None else builder(pools, tables)
         arms.append(
             [leg for table, row in zip(tables, fixed, strict=True) for leg in paired_legs(table, deck_ids(row), field)]
         )
     stats = {}
     rows = play_legs(arms[0] + arms[1], play, identity=identity, cache=cache, stats=stats, fail_on_error=True)
     return score(rows[: len(arms[0])], rows[len(arms[0]) :], tables) | {"games": stats}
+
+
+def frozen_builder(args, cards, catalog, manifest, benchmark_path, chosen, judge, pilot):
+    """Load only a fixed-pool winner evaluated against the same greedy control under both pilots."""
+    from bolt import builder_checkpoint, builder_eval, sim
+
+    primary_path, sensitivity_path = args.builder_reports
+    primary, sensitivity = (json.loads(path.read_text()) for path in args.builder_reports)
+    if any(report["status"] != "complete" for report in (primary, sensitivity)):
+        raise ValueError("paired builder evaluations must both be complete")
+    identity, second = (report["identity"] for report in (primary, sensitivity))
+    first_role, second_role = (report["drafters"][chosen] for report in (primary, sensitivity))
+    invariant = identity.keys() - {"game", "execution"}
+    if (
+        identity["premier"] != manifest
+        or identity["scope"] != "benchmark"
+        or identity["split"] != "val"
+        or identity["baseline_sha256"] != file_digest(benchmark_path)
+        or any(second.get(k) != identity[k] for k in invariant)
+        or first_role["cached_pools_sha256"] != second_role["cached_pools_sha256"]
+        or second["game"]["name"] != "raw"
+        or identity["game"]["engine"]["binary_sha256"] != second["game"]["engine"]["binary_sha256"]
+        or any(identity["game"][cap] != second["game"][cap] for cap in ("max_turns", "max_moves"))
+        or identity["game"] != pilot
+    ):
+        raise ValueError("expected matching completed smart and raw paired builder evaluations")
+    primary_score, secondary_score = (role["scores"]["challenger"] for role in (first_role, second_role))
+    if (
+        not primary_score["development_gain_supported"]
+        or primary_score["engine_errors"]
+        or secondary_score["engine_errors"]
+        or secondary_score["gain_bounds"][0] <= 0
+    ):
+        raise ValueError("no supported builder gain for the incumbent under both pilots; retain the greedy builder")
+
+    model, info = builder_checkpoint.load(args.builder, "builder", cards, catalog)
+    if info != identity["builder"]:
+        raise ValueError("builder checkpoint differs from the paired evaluations")
+    ranker = None
+    strength = identity["strength"]
+    if args.builder_strength is not None:
+        model_strength, info = builder_checkpoint.load(args.builder_strength, "strength", cards, catalog)
+        if strength is None or any(info[key] != strength[key] for key in info):
+            raise ValueError("strength checkpoint differs from the paired evaluations")
+        ranker = model_strength.ranker(strength["ranking_pilot"])
+    elif strength is not None:
+        raise ValueError("paired builder evaluations require their strength checkpoint")
+    if identity["code"] != builder_eval.builder_code_identity():
+        raise ValueError("paired builder implementation changed")
+    allowed = builder_eval.playable_mask(cards, catalog)
+
+    def build(pools, tables):
+        pool_counts = sim.pools_to_counts(pools[:, 0], cards.n)
+        if ranker is None:
+            return model.build(pool_counts, allowed=allowed)
+        controls = build_pool_decks(pools, judge, cards)
+        decks = []
+        for pool, control, table in zip(pool_counts, controls, tables, strict=True):
+            candidates = model.candidates(
+                pool,
+                incumbent=control,
+                allowed=allowed,
+                scorer=ranker,
+                seed=keyed_seed(identity["seed"], "builder", table["id"]),
+                steps=identity["refinement_steps"],
+            )
+            selected, _ = builder_eval.select_build(candidates, ranker)
+            decks.append(candidates[selected])
+        return np.stack(decks)
+
+    return build, {
+        "identity": identity,
+        "primary_report": file_digest(primary_path),
+        "sensitivity_report": file_digest(sensitivity_path),
+    }
 
 
 # Games depend on the installed engine binary; engine sources edited without a rebuild, and the
@@ -256,6 +351,9 @@ def main():
     ap.add_argument("--neighbors", type=Path, help="fixed neighbor weights (default: released human model)")
     ap.add_argument("--kl-reference", type=Path, help="frozen KL reference (default: initial actor)")
     ap.add_argument("--baseline", type=Path, help="frozen evaluation baseline (default: the development incumbent)")
+    ap.add_argument("--builder", type=Path, help="independently evaluated deck builder (default: greedy)")
+    ap.add_argument("--builder-strength", type=Path, help="strength checkpoint used by the selected builder, if any")
+    ap.add_argument("--builder-reports", nargs=2, type=Path, metavar=("SMART", "RAW"), help="paired builder reports")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--budget-seconds", type=float, default=3600)
     ap.add_argument("--target", type=float, help="preselected development win-rate target in [0,1]")
@@ -272,6 +370,8 @@ def main():
     add_pilot(ap)
     add_update_args(ap)
     args = ap.parse_args()
+    if bool(args.builder) != bool(args.builder_reports) or (args.builder_strength and not args.builder):
+        ap.error("--builder and --builder-reports must be supplied together")
     if (
         args.tables < 2
         or min(
@@ -319,8 +419,8 @@ def train(args, start, meter):
 
     runtime(args.threads)
     torch.manual_seed(args.seed)
-    cards = CardInfo()
-    frozen = read_frozen(args.manifest, Catalog.engine(), benchmark=True)
+    cards, catalog = CardInfo(), Catalog.engine()
+    frozen = read_frozen(args.manifest, catalog, benchmark=True)
     benchmark = json.loads(args.benchmark_report.read_text())
     if frozen.manifest["cards"] != cards.names:
         raise ValueError("frozen card order differs from builder catalog")
@@ -353,6 +453,11 @@ def train(args, start, meter):
     play, pilot, execution = pilot_runner(
         args.pilot, args.raw_pilot, workers=args.workers, max_moves=args.max_moves, max_turns=args.max_turns
     )
+    builder, builder_id = (
+        frozen_builder(args, cards, catalog, frozen.manifest["id"], args.benchmark_report, chosen, judge, pilot)
+        if args.builder
+        else (None, None)
+    )
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     checkpoint_dir = args.checkpoint_dir or checkpoint_dir_for(args.out)
     last, best = checkpoint_dir / "last.pt", checkpoint_dir / "best.pt"
@@ -365,6 +470,7 @@ def train(args, start, meter):
         "reference": ref_id,
         "baseline": baseline_id,
         "judge": judge_id,
+        "builder": builder_id,
         "pilot": pilot,
         "execution": execution,
         "learner": file_digest(__file__),
@@ -421,11 +527,9 @@ def train(args, start, meter):
         return elapsed + monotonic() - start
 
     # The incumbent's development decks never change: draft them once and cache their legs.
-    control = build_pool_decks(
-        draft_pools(frozen, "val", frozen.panel("val"), baseline, neighbors, greedy=True, compact=True)[0],
-        judge,
-        cards,
-    )
+    val_tables = frozen.panel("val")
+    pools, _ = draft_pools(frozen, "val", val_tables, baseline, neighbors, greedy=True, compact=True)
+    control = build_pool_decks(pools, judge, cards) if builder is None else builder(pools, val_tables)
     next_save = args.save_every * (int(elapsed // args.save_every) + 1)
 
     def next_deadline():
@@ -499,7 +603,9 @@ def train(args, start, meter):
         began = now()
         try:
             if action == "update":
-                entry = collect_update(frozen, i + 1, model, neighbors, ref, judge, cards, opt, play, args, phase)
+                entry = collect_update(
+                    frozen, i + 1, model, neighbors, ref, judge, cards, opt, play, args, phase, builder=builder
+                )
                 entry.update(development=None, elapsed_seconds=now(), update_seconds=now() - began, selected=False)
                 history.append(entry)
                 persist()
@@ -519,6 +625,7 @@ def train(args, start, meter):
                         control=control,
                         cache=cache,
                         identity=pilot,
+                        builder=builder,
                     )
                 entry = history[-1]
                 finished = now()

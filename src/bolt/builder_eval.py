@@ -7,9 +7,18 @@ from time import monotonic
 import numpy as np
 
 from .cards import COLORS
+from .data import ROOT
 from .deck_builder import basic_ids, candidate_scores, legal_deck, legal_rows
 from .premier import TreeMeter, deck_ids, paired_legs, play_legs, score, tree_rss_mib
+from .premier_data import file_digest
 from .sim import PACK, ROUNDS, SEATS, keyed_seed
+
+
+def builder_code_identity():
+    return {
+        name: file_digest(ROOT / "src/bolt" / name)
+        for name in ("deck_builder.py", "builder_eval.py", "deck_strength.py")
+    }
 
 
 def playable_mask(cards, catalog):
@@ -118,6 +127,15 @@ def cached_pool(record, cards):
     return np.bincount(pick[0], minlength=cards.n + 1)[1:]
 
 
+def select_build(proposed, scorer):
+    """Choose the same pregame build in evaluation and subsequent drafter training."""
+    if scorer is None:
+        return next(iter(proposed)), None
+    names, decks = zip(*proposed.items(), strict=True)
+    ranking = candidate_scores(scorer, np.stack(decks))
+    return names[int(ranking.argmax())], ranking
+
+
 def paired_report(
     tables,
     field,
@@ -151,16 +169,13 @@ def paired_report(
         proposed = model.candidates(
             pool, incumbent=control, allowed=allowed, scorer=scorer, seed=keyed_seed(seed, "builder", key), steps=steps
         )
-        names = list(proposed)
-        decks = np.stack(list(proposed.values()))
         if (
-            len(names) > 4
-            or not all(legal_deck(d, pool, cards, allowed=allowed) for d in decks)
+            len(proposed) > 4
+            or not all(legal_deck(d, pool, cards, allowed=allowed) for d in proposed.values())
             or not np.array_equal(proposed["incumbent"], control)
         ):
             raise ValueError("builder proposal violates the paired deck contract")
-        ranking = candidate_scores(scorer, decks) if scorer is not None else None
-        choice = names[int(ranking.argmax())] if ranking is not None else names[0]
+        choice, ranking = select_build(proposed, scorer)
         selected[choice] += 1
         if "exploration" not in proposed:
             raise ValueError("could not generate a distinct exploration deck")

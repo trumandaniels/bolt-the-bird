@@ -21,6 +21,7 @@ from train_premier import (
     training_rewards,
 )
 
+# isort: split
 from bolt.data import ROOT, split_of
 from bolt.models import DraftTransformer
 from bolt.play_arena import Catalog
@@ -280,7 +281,7 @@ def test_elapsed_resume_does_not_repeat_a_completed_check(tmp_path, monkeypatch,
     checks = []
     completed = []
 
-    def run_update(frozen, i, model, *args):
+    def run_update(frozen, i, model, *args, **kwargs):
         with torch.no_grad():
             next(model.parameters()).fill_(i)
         clock[0] += 12
