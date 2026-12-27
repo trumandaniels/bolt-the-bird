@@ -89,6 +89,8 @@ def test_frozen_tables_conserve_duplicate_cards_and_replay_in_any_order():
     # The recorded sampling scores are the padded actor's, so the learner need not rescore the rows.
     expected = low(log["pool"], log["pack"], log["pack_number"], log["pick_number"])
     torch.testing.assert_close(log["logits"], expected, atol=0, rtol=0)
+    chosen = expected.log_softmax(1).gather(1, log["action"][:, None]).squeeze(1)
+    torch.testing.assert_close(log["old_logp"], chosen, atol=0, rtol=0)
     torch.testing.assert_close(compact_log["logits"], expected, atol=1e-6, rtol=1e-5)
     assert "logits" not in run([0, 1], low, True)[1]
     assert (pools > 0).sum(-1).tolist() == [[42] * 8] * 2
