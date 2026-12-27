@@ -1073,6 +1073,37 @@ def test_privileged_critic_changes_only_future_trajectory_features():
     torch.testing.assert_close(before, padded(actor, log, torch.arange(42)), rtol=0, atol=0)
 
 
+def test_allocation_profiles_two_independent_blocks_without_imputing_caps(tmp_path):
+    from profile_premier import allocation_sample
+
+    tables = [{"id": key, "seed": seed, "deals": ["field"] * 32} for key, seed in zip("abc", (1, 2, 3), strict=True)]
+    field = {"field": (7,) * 40}
+    decks = np.eye(3, dtype=int) * 40
+    by_job = {
+        leg["jobs"][0]: "move_cap" if table["id"] == "c" and leg["deal"] == 18 else f"p{leg['seat']}"
+        for table, deck_id in zip(tables, range(3), strict=True)
+        for leg in paired_legs(table, (deck_id,) * 40, field, both_starts=False)
+    }
+    calls = []
+
+    def play(jobs):
+        calls.extend(jobs)
+        return [{"result": by_job[job]} for job in jobs]
+
+    with Cache(tmp_path / "allocation.sqlite3") as cache:
+        wins, excluded, rows = allocation_sample(tables, field, decks, play, "smart", cache, on_batch=None)
+        assert len(calls) == len(rows) == 96
+        for start in range(0, 96, 32):
+            block = calls[start : start + 32]
+            assert len({job[2] for job in block}) == 32
+            assert len({job[-1] for job in block}) == 32
+        assert excluded == ["c"]
+        assert wins.tolist() == [[True] * 32, [True] * 32]
+        replay, rejected, _ = allocation_sample(tables, field, decks, play, "smart", cache, on_batch=None)
+        np.testing.assert_array_equal(replay, wins)
+        assert rejected == excluded and len(calls) == 96
+
+
 def test_game_allocation_separates_deck_quality_from_game_noise():
     from bolt.premier import variance_components
 

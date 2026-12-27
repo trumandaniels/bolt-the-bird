@@ -29,8 +29,12 @@ from bolt.premier import (
     TreeMeter,
     atomic_json,
     build_pool_decks,
+    deck_ids,
     draft_pools,
     load_draft_weights,
+    paired_legs,
+    play_legs,
+    variance_components,
 )
 
 # isort: split
@@ -106,6 +110,100 @@ def profile_development(a, out, frozen, weights, chosen, neighbors, judge, cards
     atomic_json(a.out, out)
 
 
+def allocation_sample(tables, field, decks, play, pilot, cache, *, on_batch):
+    """Play two 16-game blocks per training pool, with independent opponents, starts and shuffles."""
+    import numpy as np
+
+    legs = [
+        leg
+        for table, deck in zip(tables, decks, strict=True)
+        for leg in paired_legs(table, deck_ids(deck), field, both_starts=False)
+    ]
+    rows = play_legs(legs, play, identity=pilot, cache=cache, fail_on_error=True, on_batch=on_batch)
+    valid = {"p0", "p1"}
+    wins, incomplete = [], []
+    for i, table in enumerate(tables):
+        games = rows[32 * i : 32 * (i + 1)]
+        if len(games) != 32 or any(row["table"] != table["id"] for row in games):
+            raise ValueError("allocation study needs 32 ordered independent games per pool")
+        final = [row["attempts"][-1]["result"] for row in games]
+        if not all(result in valid for result in final):
+            incomplete.append(table["id"])
+        else:
+            wins.append([result == f"p{row['seat']}" for result, row in zip(final, games, strict=True)])
+    return np.asarray(wins, dtype=bool).reshape(-1, 32), incomplete, rows
+
+
+def profile_allocation(a, out, frozen, baseline, neighbors, judge, cards):
+    """Measure the nested allocation curve without selecting or training any policy."""
+    if out["status"] == "complete":
+        return
+    (threads,) = a.thread_counts
+    runtime(threads)
+    meter = TreeMeter()
+    meter.start()
+    play, pilot, execution = pilot_runner(
+        a.pilot, a.raw_pilot, workers=threads, max_moves=a.max_moves, max_turns=a.max_turns
+    )
+    start = monotonic()
+    tables = frozen.training_tables(a.seed, [f"allocation-{i:05d}" for i in range(a.tables)], 32)
+    field = frozen.field("train")
+    pools = draft_pools(frozen, "train", tables, baseline, neighbors, greedy=True, compact=True)[0]
+    decks = build_pool_decks(pools, judge, cards)
+    trial = out.setdefault(
+        "allocation",
+        {
+            "split": "train",
+            "games_per_block": 16,
+            "blocks": 2,
+            "pools": len(tables),
+            "draft_and_build_seconds": monotonic() - start,
+            "played_attempts": 0,
+            "game_seconds": 0.0,
+        },
+    )
+    out.update(pilot=pilot, execution=execution)
+    atomic_json(a.out, out)
+    batch_start = monotonic()
+
+    def record(_inputs, results):
+        nonlocal batch_start
+        trial["played_attempts"] += len(results)
+        trial["game_seconds"] += monotonic() - batch_start
+        out["peak_tree_rss_mib"] = meter.peak_mib
+        atomic_json(a.out, out)
+        batch_start = monotonic()
+
+    try:
+        with Cache(a.out.with_suffix(".sqlite3")) as cache:
+            result, incomplete, rows = allocation_sample(tables, field, decks, play, pilot, cache, on_batch=record)
+        atomic_json(a.out.with_suffix(".legs.json"), rows)
+        trial["incomplete_pool_ids"] = incomplete
+        trial["complete_pools"] = len(result)
+        if incomplete:
+            # Conditioning on decisive games may change the deck population or game-length distribution.
+            trial["estimate"] = None
+            trial["decision"] = "unresolved_games"
+        elif not trial["played_attempts"] or not trial["game_seconds"]:
+            raise ValueError("allocation profiling needs measured uncached game cost")
+        else:
+            trial["observed_win_by_prefix"] = {str(n): float(result[:, :n].mean()) for n in (2, 4, 8, 16, 32)}
+            trial["estimate"] = variance_components(
+                result,
+                draft_seconds=trial["draft_and_build_seconds"] / len(tables),
+                game_seconds=trial["game_seconds"] / trial["played_attempts"],
+                seed=a.seed,
+            )
+            trial["decision"] = (
+                "between_variance_unresolved" if trial["estimate"]["between_indistinguishable_from_zero"]
+                else "estimated_not_validated_at_equal_time"
+            )  # fmt: skip
+        out["status"] = "complete"
+    finally:
+        out["peak_tree_rss_mib"] = meter.stop()
+        atomic_json(a.out, out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--manifest", type=Path, required=True)
@@ -122,6 +220,9 @@ def main():
     )
     variants.add_argument(
         "--development-cache", action="store_true", help="time two full checks without any PPO updates"
+    )
+    variants.add_argument(
+        "--game-allocation", action="store_true", help="estimate game allocation using two 16-game training blocks"
     )
     ap.add_argument(
         "--eval-tables", type=int, default=1, help="development tables per update profile; 0 skips evaluation"
@@ -150,6 +251,10 @@ def main():
         ap.error("--compare-game-chunks requires the Premier smart pilot")
     if a.development_cache and (len(a.thread_counts) != 1 or a.out.exists() or a.out.with_suffix(".sqlite3").exists()):
         ap.error("--development-cache requires one thread count and a fresh output file")
+    if a.game_allocation and (
+        len(a.thread_counts) != 1 or a.tables < 3 or (a.out.with_suffix(".sqlite3").exists() and not a.out.exists())
+    ):
+        ap.error("--game-allocation needs at least three pools, one thread count and its own cache")
     if not a.fixture and a.pilot != "smart-1x2":
         ap.error("profile the primary smart-pilot workload on benchmark data")
     start = monotonic()
@@ -174,7 +279,9 @@ def main():
     judge, _ = weights["judge_b"]
     panel = frozen.panel("val")
     tables = panel if a.development_cache else panel[: a.eval_tables]
-    if frozen.manifest["cards"] != cards.names or (not a.development_cache and len(tables) != a.eval_tables):
+    if frozen.manifest["cards"] != cards.names or (
+        not (a.development_cache or a.game_allocation) and len(tables) != a.eval_tables
+    ):
         raise ValueError("frozen catalog mismatch or insufficient development tables")
     identity = {
         "manifest": frozen.manifest["id"],
@@ -213,9 +320,12 @@ def main():
         out.update(status="engine_error", engine_failure={"job": exc.job, "outcome": exc.row})
         atomic_json(a.out, out)
 
-    if a.development_cache:
+    if a.development_cache or a.game_allocation:
         try:
-            profile_development(a, out, frozen, weights, chosen, neighbors, judge, cards, tables)
+            if a.game_allocation:
+                profile_allocation(a, out, frozen, baseline, neighbors, judge, cards)
+            else:
+                profile_development(a, out, frozen, weights, chosen, neighbors, judge, cards, tables)
         except EngineGameError as exc:
             failed(exc)
             raise
