@@ -9,7 +9,9 @@ import json
 import resource
 import sys
 import time
+from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 
 import numpy as np
@@ -364,15 +366,19 @@ def transfer_report(model, dataset, mapping, known, args):
     }
 
 
-def transfer_fit(model, datasets, maps, args, opt, *, deadline, max_decisions, rngs):
-    """Round-robin full histories. Equal-pick arms use exactly the same non-forced decision budget."""
+def transfer_fit(model, datasets, maps, args, opt, *, deadline, cursor, save):
+    """Round-robin full histories. Resume only at a complete round across active sources."""
     model.train()
-    batches = [
-        iter(data.histories("train", args.draft_batch, rng=rng)) for data, rng in zip(datasets, rngs, strict=True)
-    ]
-    counters = [{"drafts": 0, "picks": 0} for _ in batches]
-    active = list(range(len(batches)))
-    limit = None if max_decisions is None else max_decisions // len(batches)
+    if cursor is None:
+        cursor = {"counts": [{"drafts": 0, "picks": 0, "batches": 0} for _ in datasets],
+                  "active": list(range(len(datasets)))}  # fmt: skip
+    counters, active = cursor["counts"], cursor["active"]
+    batches = {
+        i: islice(datasets[i].histories("train", args.draft_batch, rng=np.random.default_rng(args.seed)),
+                  counters[i]["batches"], None)
+        for i in active
+    }  # fmt: skip
+    limit = None if args.transfer_picks is None else args.transfer_picks // len(datasets)
     status = "complete"
     while active:
         if time.monotonic() >= deadline:
@@ -399,19 +405,30 @@ def transfer_fit(model, datasets, maps, args, opt, *, deadline, max_decisions, r
                 opt.step()
             counters[i]["drafts"] += len(picks)
             counters[i]["picks"] += len(labels)
+            counters[i]["batches"] += 1
             if limit is not None and counters[i]["picks"] == limit:
                 active.remove(i)
-    return status, counters
+        save(cursor)
+    return status, [{"drafts": row["drafts"], "picks": row["picks"]} for row in counters]
 
 
-def transfer_adapt(model, target, mapping, opt, args, known, retention, retention_map):
+def transfer_adapt(model, target, mapping, opt, args, known, retention, retention_map, *, cursor, save):
     batches = iter(target.histories("train", args.draft_batch, rng=np.random.default_rng(args.seed + 1),
                                    limit=args.adapt_drafts[-1]))  # fmt: skip
     batch = None
-    used = 0
-    curve = []
+    base, used, curve = cursor["seconds"], cursor["used"], cursor["curve"]
     start = time.monotonic()
-    for mark in args.adapt_drafts:
+    skipped = 0
+    while skipped < used:
+        _, packs, picks = next(batches)
+        count = min(len(packs), used - skipped)
+        skipped += count
+        batch = packs[count:], picks[count:]
+
+    def seconds():
+        return base + time.monotonic() - start
+
+    for mark in args.adapt_drafts[len(curve) :]:
         model.train()
         while used < mark:
             if batch is None or not len(batch[0]):
@@ -428,21 +445,38 @@ def transfer_adapt(model, target, mapping, opt, args, known, retention, retentio
                 opt.step()
             batch = batch[0][count:], batch[1][count:]
             used += count
+            save({"used": used, "curve": curve, "seconds": seconds()})
         curve.append(
             {
                 "drafts": mark,
-                "elapsed_seconds": time.monotonic() - start,
+                "elapsed_seconds": seconds(),
                 "target": transfer_report(model, target, mapping, known, args),
                 "retention": transfer_report(model, retention, retention_map, known, args),
             }
         )
+        save({"used": used, "curve": curve, "seconds": seconds()}, force=True)
     return curve
 
 
-def transfer_experiment(args):
-    from bolt import cards, models, premier, premier_data
+def save_transfer_weights(path, state):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as stream:
+        torch.save(state, stream)
+    Path(stream.name).replace(path)
 
-    if args.out.exists() or args.checkpoint.exists():
+
+def transfer_experiment(args):
+    from bolt import cards, models, premier, premier_data, rl, sim
+
+    pending = args.checkpoint.with_name(f"{args.checkpoint.stem}-pending.pt")
+    adapted = args.checkpoint.with_name(f"{args.checkpoint.stem}-adapted.pt")
+    paths = (args.out.resolve(), args.checkpoint.resolve(), pending.resolve(), adapted.resolve())
+    if len(set(paths)) != len(paths):
+        raise ValueError("use distinct transfer report and checkpoint paths")
+    if args.resume_transfer:
+        if not pending.is_file() or (args.out.exists() and json.loads(args.out.read_text())["status"] == "complete"):
+            raise ValueError("resume requires an unfinished transfer checkpoint")
+    elif any(path.exists() for path in paths):
         raise ValueError("use new transfer output and checkpoint paths")
     start = time.monotonic()
     torch.set_num_threads(args.threads)
@@ -468,16 +502,8 @@ def transfer_experiment(args):
         len(names), d=96, heads=4, layers=2, position_stride=15, rounds=sources[0].layout.rounds
     )
     model.card = models.TransferCards(features, known[1:], 96, args.transfer_features)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
-    deadline = start + args.budget_seconds
-    train_start = time.monotonic()
-    status, training = transfer_fit(
-        model, sources, maps, args, opt, deadline=deadline, max_decisions=args.transfer_picks,
-        rngs=[np.random.default_rng(args.seed) for _ in sources],
-    )  # fmt: skip
     target_map = maps[target.manifest["id"]]
     retention_map = maps[retention.manifest["id"]]
-    source_picks = sum(row["picks"] for row in training)
     identity = {
         "features": args.transfer_features, "feature_schema": cards.PRINTED_FEATURES,
         "text_schema": cards.TEXT_FEATURES if args.transfer_features == "rules-text" else None,
@@ -485,23 +511,84 @@ def transfer_experiment(args):
         "retention": retention.manifest["id"], "seed": args.seed, "draft_batch": args.draft_batch,
         "pick_budget": args.transfer_picks, "budget_seconds": args.budget_seconds,
         "catalog": models.catalog_digest(names).hex(), "outcome": "pick prediction only",
+        "threads": args.threads, "lr": args.lr, "dev_limit": args.dev_limit,
+        "adapt_drafts": args.adapt_drafts, "correction": args.transfer_correction,
+        "save_every": args.transfer_save_every,
+        "code": {Path(path).stem: file_digest(path)
+                 for path in (__file__, cards.__file__, models.__file__, premier_data.__file__, rl.__file__, sim.__file__)},
     }  # fmt: skip
-    result = {
-        "identity": identity,
-        "fit_status": status,
-        "training": training,
-        "fit_seconds": time.monotonic() - train_start,
-        "source_seconds": time.monotonic() - start,
-        "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-    }
-    if not source_picks or (args.transfer_picks is not None and source_picks != args.transfer_picks):
-        premier.atomic_json(args.out, result | {"status": "incomplete_source_budget"})
-        return
-    result["zero_shot"] = transfer_report(model, target, target_map, known[1:], args)
-    result["before_adaptation_retention"] = transfer_report(model, retention, retention_map, known[1:], args)
-    args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"identity": identity, "names": names, "weights": model.state_dict()}, args.checkpoint)
-    premier.atomic_json(args.out, result | {"status": "zero_shot_complete"})
+    result = {"identity": identity}
+    state = None
+    if args.resume_transfer:
+        state = torch.load(pending, weights_only=True, map_location="cpu")
+        if state["identity"] != identity or state["output"] != str(paths[0]):
+            raise ValueError("transfer checkpoint does not match the frozen run")
+        model.load_state_dict(state["model"])
+        torch.set_rng_state(state["rng"])
+        result.update(state["result"])
+
+    def saver(phase, opt, elapsed=None):
+        saved = time.monotonic()
+
+        def save(cursor=None, *, force=False):
+            nonlocal saved
+            now = time.monotonic()
+            if force or now - saved >= args.transfer_save_every:
+                result["peak_rss_kib"] = max(
+                    result.get("peak_rss_kib", 0), resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                )
+                save_transfer_weights(
+                    pending,
+                    {
+                        "identity": identity,
+                        "output": str(paths[0]),
+                        "phase": phase,
+                        "cursor": cursor,
+                        "model": model.state_dict(),
+                        "optimizer": opt.state_dict() if opt is not None else None,
+                        "rng": torch.get_rng_state(),
+                        "result": result,
+                        "elapsed": elapsed(now) if elapsed is not None else None,
+                    },
+                )
+                saved = now
+
+        return save
+
+    if state is None or state["phase"] == "source":
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        spent = {"source_seconds": 0.0, "fit_seconds": 0.0} if state is None else state["elapsed"]
+        cursor = None if state is None else state["cursor"]
+        if state is not None:
+            opt.load_state_dict(state["optimizer"])
+        train_start = time.monotonic()
+
+        def elapsed(now):
+            return {"source_seconds": spent["source_seconds"] + now - start,
+                    "fit_seconds": spent["fit_seconds"] + now - train_start}  # fmt: skip
+
+        save = saver("source", opt, elapsed)
+        save(cursor, force=True)
+        status, training = transfer_fit(
+            model, sources, maps, args, opt, deadline=start + args.budget_seconds - spent["source_seconds"],
+            cursor=cursor, save=save,
+        )  # fmt: skip
+        source_picks = sum(row["picks"] for row in training)
+        result.update(fit_status=status, training=training, **elapsed(time.monotonic()))
+        if not source_picks or (args.transfer_picks is not None and source_picks != args.transfer_picks):
+            premier.atomic_json(args.out, result | {"status": "incomplete_source_budget"})
+            pending.unlink()
+            return
+        saver("fitted", None)(force=True)
+
+    if "zero_shot" not in result:
+        zero_start = time.monotonic()
+        result["zero_shot"] = transfer_report(model, target, target_map, known[1:], args)
+        result["before_adaptation_retention"] = transfer_report(model, retention, retention_map, known[1:], args)
+        result["zero_shot_eval_seconds"] = time.monotonic() - zero_start
+        save_transfer_weights(args.checkpoint, {"identity": identity, "names": names, "weights": model.state_dict()})
+        premier.atomic_json(args.out, result | {"status": "zero_shot_complete"})
+        saver("zero_shot", None)(force=True)
     if args.adapt_drafts:
         target = premier_data.read_transfer(args.transfer_target, splits=("train",))
         if target.manifest["id"] != identity["target"]:
@@ -513,13 +600,28 @@ def transfer_experiment(args):
         else:
             model.card.known[torch.as_tensor(target_map[1:])] = True
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr)
-        result["adaptation"] = transfer_adapt(model, target, target_map, opt, args, known[1:], retention, retention_map)
-        adapted = args.checkpoint.with_name(f"{args.checkpoint.stem}-adapted.pt")
-        torch.save(
-            {"identity": identity, "names": names, "weights": model.state_dict(), "adapted": args.adapt_drafts[-1],
-             "learned_id_correction": model.card.use_correction}, adapted,
-        )  # fmt: skip
+        cursor = {"used": 0, "curve": [], "seconds": 0.0}
+        if state is not None and state["phase"] == "adapt":
+            opt.load_state_dict(state["optimizer"])
+            cursor = state["cursor"]
+        save = saver("adapt", opt)
+        save(cursor, force=True)
+        result["adaptation"] = transfer_adapt(
+            model, target, target_map, opt, args, known[1:], retention, retention_map, cursor=cursor, save=save
+        )
+        save_transfer_weights(
+            adapted,
+            {
+                "identity": identity,
+                "names": names,
+                "weights": model.state_dict(),
+                "adapted": args.adapt_drafts[-1],
+                "learned_id_correction": model.card.use_correction,
+            },
+        )
+    result["peak_rss_kib"] = max(result["peak_rss_kib"], resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     premier.atomic_json(args.out, result | {"status": "complete"})
+    pending.unlink()
 
 
 def main():
@@ -559,6 +661,10 @@ def main():
     ap.add_argument("--transfer-picks", type=int, help="equal total decisions; omit for elapsed matching")
     ap.add_argument("--adapt-drafts", type=int, nargs="*", default=[1000, 5000])
     ap.add_argument(
+        "--resume-transfer", action="store_true", help="resume this exact transfer run from its pending checkpoint"
+    )
+    ap.add_argument("--transfer-save-every", type=float, default=60, help="transfer checkpoint interval in seconds")
+    ap.add_argument(
         "--transfer-correction", action="store_true", help="adapt only the zero-initialized card correction"
     )
     a = ap.parse_args()
@@ -574,9 +680,10 @@ def main():
         return
     if a.transfer_sources:
         if not 1 <= len(a.transfer_sources) <= 2 or not a.transfer_target or not a.out or not a.checkpoint:
-            ap.error("supply one or two sources, a withheld target, and new report and checkpoint paths")
+            ap.error("supply one or two sources, a withheld target, and report and checkpoint paths")
         if (
-            min(a.budget_seconds, a.draft_batch, a.threads, a.lr) <= 0 or a.seed < 0
+            min(a.budget_seconds, a.draft_batch, a.threads, a.lr, a.transfer_save_every) <= 0 or a.seed < 0
+            or not all(np.isfinite(x) for x in (a.budget_seconds, a.lr, a.transfer_save_every))
             or a.adapt_drafts != sorted(set(a.adapt_drafts)) or any(n < 1 for n in a.adapt_drafts)
             or (a.transfer_picks is not None and (a.transfer_picks <= 0 or a.transfer_picks % 2))
         ):  # fmt: skip

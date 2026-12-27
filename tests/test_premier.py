@@ -221,8 +221,8 @@ def test_raw_17lands_histories_and_first_decks(tmp_path, monkeypatch):
         read_frozen(out, cat)
 
 
-def test_cross_set_transfer_freezes_formats_and_reports_unseen_choices(tmp_path):
-    from train import transfer_experiment
+def test_cross_set_transfer_freezes_formats_and_reports_unseen_choices(tmp_path, monkeypatch):
+    import train
 
     # isort: split
     from bolt import premier_data, sim
@@ -270,13 +270,13 @@ def test_cross_set_transfer_freezes_formats_and_reports_unseen_choices(tmp_path)
     args = SimpleNamespace(
         transfer_sources=[outputs["FDN"], outputs["TDM"]], transfer_target=outputs["EOE"],
         transfer_retention=None, transfer_features="printed", budget_seconds=30, draft_batch=1, threads=1,
-        seed=3, lr=0.001, transfer_picks=12, dev_limit=2, adapt_drafts=[1, 2], transfer_correction=True,
-        out=tmp_path / "report.json", checkpoint=tmp_path / "zero-shot.pt",
+        seed=3, lr=0.001, transfer_picks=44, dev_limit=2, adapt_drafts=[1, 2], transfer_correction=True,
+        transfer_save_every=1e-9, resume_transfer=False, out=tmp_path / "report.json", checkpoint=tmp_path / "zero-shot.pt",
     )  # fmt: skip
-    transfer_experiment(args)
+    train.transfer_experiment(args)
     report = json.loads(args.out.read_text())
     assert report["status"] == "complete" and report["identity"]["outcome"] == "pick prediction only"
-    assert [item["picks"] for item in report["training"]] == [6, 6]
+    assert [item["picks"] for item in report["training"]] == [22, 22]
     assert report["zero_shot"]["all"]["picks"] == report["zero_shot"]["reprints"]["picks"] == 36
     assert report["zero_shot"]["unseen"]["picks"] == 0
     assert [item["drafts"] for item in report["adaptation"]] == [1, 2]
@@ -285,12 +285,77 @@ def test_cross_set_transfer_freezes_formats_and_reports_unseen_choices(tmp_path)
     assert not before["weights"]["card.identities.weight"].any()
     assert after["weights"]["card.identities.weight"].any()
     torch.testing.assert_close(before["weights"]["card.projection.weight"], after["weights"]["card.projection.weight"])
+    args.out, args.checkpoint = tmp_path / "resumed.json", tmp_path / "resumed.pt"
+    pending = tmp_path / "resumed-pending.pt"
+    real_pick_rows = train.transfer_pick_rows
+    real_report = train.transfer_report
+    calls = 0
+
+    def interrupt_source(*params):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError("source interrupted")
+        return real_pick_rows(*params)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(train, "transfer_pick_rows", interrupt_source)
+        with pytest.raises(RuntimeError, match="source interrupted"):
+            train.transfer_experiment(args)
+    state = torch.load(pending, weights_only=True)
+    assert [row["picks"] for row in state["cursor"]["counts"]] == [18, 21]
+
+    args.resume_transfer = True
+    args.seed += 1
+    with pytest.raises(ValueError, match="does not match"):
+        train.transfer_experiment(args)
+    args.seed -= 1
+    calls = 0
+
+    def interrupt_adaptation(*params):
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            raise RuntimeError("adaptation interrupted")
+        return real_report(*params)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(train, "transfer_report", interrupt_adaptation)
+        with pytest.raises(RuntimeError, match="adaptation interrupted"):
+            train.transfer_experiment(args)
+    assert json.loads(args.out.read_text())["status"] == "zero_shot_complete"
+    state = torch.load(pending, weights_only=True)
+    assert [row["drafts"] for row in state["cursor"]["curve"]] == [1]
+    train.transfer_experiment(args)
+    assert not pending.exists()
+    resumed = json.loads(args.out.read_text())
+    assert resumed["zero_shot"] == report["zero_shot"]
+    for actual, ref in zip(resumed["adaptation"], report["adaptation"], strict=True):
+        assert {k: v for k, v in actual.items() if k != "elapsed_seconds"} == {
+            k: v for k, v in ref.items() if k != "elapsed_seconds"
+        }
+    resumed_weights = torch.load(tmp_path / "resumed-adapted.pt", weights_only=True)["weights"]
+    torch.testing.assert_close(resumed_weights, after["weights"], rtol=0, atol=0)
+    with pytest.raises(ValueError, match="unfinished"):
+        train.transfer_experiment(args)
+
+    args.out, args.checkpoint = tmp_path / "expired.json", tmp_path / "expired.pt"
+    args.resume_transfer = False
+    args.budget_seconds = 1e-9
+    train.transfer_experiment(args)
+    expired = json.loads(args.out.read_text())
+    assert expired["status"] == "incomplete_source_budget"
+    assert "zero_shot" not in expired and "adaptation" not in expired
+    assert not args.checkpoint.exists()
+    args.budget_seconds = 30
+
     # Exclude target labels from a zero-shot run even if its training archive has become invalid.
     part = target.manifest["arrays"]["train"]["history"][0]["file"]
     (target.path / part).write_bytes(b"changed target labels")
     args.adapt_drafts = []
+    args.resume_transfer = False
     args.out, args.checkpoint = tmp_path / "zero-shot.json", tmp_path / "repeat.pt"
-    transfer_experiment(args)
+    train.transfer_experiment(args)
     assert json.loads(args.out.read_text())["zero_shot"] == report["zero_shot"]
     with pytest.raises(ValueError, match="changed transfer history"):
         premier_data.read_transfer(outputs["EOE"])
