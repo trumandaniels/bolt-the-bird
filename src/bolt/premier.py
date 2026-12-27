@@ -274,6 +274,24 @@ def score(rows, reference, tables, *, targets=(0.01, 0.02)):
     }
 
 
+def confirmation_endpoint(scores, endpoint, groups):
+    """Conservative bounds include every attempted leg; a bad sensitivity keeps the incumbent."""
+    primary = scores["primary"]
+    margin = 0.0 if endpoint == "stronger" else -0.01
+    interval = primary["bootstrap_95"]
+    failures = []
+    if primary["independent_groups"] != groups or interval is None or interval[0] <= margin:
+        failures.append("powered primary interval did not clear its precommitted margin")
+    if endpoint == "stronger" and primary["gain_bounds"][0] < 0.01:
+        failures.append("conservative observed improvement was below one percentage point")
+    if any(row["engine_errors"] for row in scores.values()):
+        failures.append("engine errors")
+    for name in ("raw", "contested", "worst_decile"):
+        if scores[name]["gain_bounds"][0] < -0.01:
+            failures.append(f"{name} could reverse the decision")
+    return {"decision": "eligible" if not failures else "retain_incumbent", "failures": failures}
+
+
 def variance_components(wins, *, draft_seconds, game_seconds, draws=2000, seed=0):
     """Between-deck variance B and within-deck variance W from equal, independent games per deck.
 

@@ -227,6 +227,155 @@ def test_table_schedule_is_independent_of_batch_and_order():
     assert len(a["packs"]) == 3 and all(len(r) == 8 for r in a["packs"])
 
 
+def test_confirmation_never_opens_before_a_seal_and_refuses_reassigned_holdout(tmp_path):
+    from bolt.premier_data import FrozenPremier, file_digest
+
+    release = tmp_path / "frozen"
+    release.mkdir()
+    archive = release / "test.npz"
+    # 24 unique openings per table; duplicate opponents must not create a new group.
+    sources = [f"draft-{i:02d}" for i in range(48)]
+    np.savez_compressed(
+        archive,
+        opening=np.ones((len(sources), 15), dtype=np.int16),
+        opening_ids=sources, field_ids=["rival1", "rival2", "duplicate"],
+        offsets=[0, 2, 4, 6], decks=[0, 1, 1, 1, 1, 0],
+    )  # fmt: skip
+    manifest = {"arrays": {"test": {"file": archive.name, "sha256": file_digest(archive)}}}
+    frozen = FrozenPremier(release, manifest)
+    with pytest.raises(ValueError, match="require a sealed"):
+        frozen.field("test")
+    out = tmp_path / "report"
+    tables = frozen.confirmation_panel("fixed-protocol", 2, 1, 42, output=out)
+    assert len(tables) == 2
+    assert all(len(row) == 8 for t in tables for row in t["packs"])
+    assert not set(tables[0]["sources"]) & set(tables[1]["sources"])
+    assert len({r for t in tables for pack in t["packs"] for r in pack}) == 48
+    assert tables == FrozenPremier(release, manifest).confirmation_panel("fixed-protocol", 2, 1, 42, output=out)
+    with pytest.raises(ValueError, match="already spent"):
+        FrozenPremier(release, manifest).confirmation_panel("better-seed", 2, 1, 7, output=out)
+    with pytest.raises(ValueError, match="already spent"):
+        FrozenPremier(release, manifest).confirmation_panel("fixed-protocol", 2, 1, 42, output=out / "other")
+    with pytest.raises(ValueError, match="already spent"):
+        frozen.confirmation_panel("fixed-protocol", 3, 1, 42, output=out)
+    copy_path = tmp_path / "insufficient"
+    copy_path.mkdir()
+    (copy_path / archive.name).write_bytes(archive.read_bytes())
+    with pytest.raises(ValueError, match="too few disjoint"):
+        FrozenPremier(copy_path, manifest).confirmation_panel("large-protocol", 3, 1, 42, output=out)
+
+
+def test_confirmation_rebuilds_and_checks_saved_decks_without_drafting_again(tmp_path):
+    from eval_premier import confirmation_decks
+
+    # isort: split
+    from bolt.sim import FOUNDATIONS, pools_to_counts
+
+    class Frozen:
+        layout = FOUNDATIONS
+
+        def packs(self, split):
+            assert split == "test"
+            return np.array([[1] * 13 + [2, 0]], dtype=np.int16)
+
+    model = DraftTransformer(2, d=8, layers=1, heads=2).eval()
+    cards = SimpleNamespace(n=2, names=["Spell", "Basic"], basic=np.array([False, True]))
+    catalog = SimpleNamespace(supported=set(cards.names))
+    calls = []
+
+    def build(pools, tables):
+        calls.append(tuple(t["id"] for t in tables))
+        spell = pools_to_counts(pools[:, 0], 2)[:, 0].astype(int).clip(max=23)
+        return np.stack((spell, 40 - spell), axis=1)
+
+    table = {"id": "holdout", "seed": 12, "packs": [[0] * 8 for _ in range(3)]}
+    decks = confirmation_decks(Frozen(), [table], {"candidate": model}, model,
+                               {"candidate": build}, cards, catalog, tmp_path, 1)  # fmt: skip
+    assert decks["candidate"] == [(0,) * 23 + (1,) * 17]
+    assert calls == [("holdout",), ("holdout",)]
+    assert json.loads((tmp_path / "candidate.json").read_text())[0]["deck"] == [23, 17]
+
+    def illegal(pools, tables):
+        return np.array([[40, 0]]) + np.array([[5, -5]])
+
+    with pytest.raises(ValueError, match="illegal or unsupported"):
+        confirmation_decks(Frozen(), [table], {"candidate": model}, model,
+                           {"candidate": illegal}, cards, catalog, tmp_path, 1)  # fmt: skip
+
+
+def confirmation_spec():
+    from bolt.premier import RELEASED, SERVICE
+
+    bundle = {"incumbent": "existing", "candidate": "selected"}
+    manifest = {"id": "frozen", "arrays": {"test": {"sha256": "holdout"}},
+                "exposure": {"excluded_test_ids": ["prior"], "confirmation_opened": False}}  # fmt: skip
+    ranking = {name: [1, 3] for name in ("simulation", "practice", "redraft", "service")}
+    metrics = {"median_pick_ms": 3, "p95_pick_ms": 4, "peak_rss_mib": 5}
+    spec = {
+        "endpoint": "stronger",
+        "panel": {"groups": 100, "deals": 2, "seed": 8,
+                  "exposure": {"test_array": "holdout", "fresh_holdout": True, "audit": "external audit",
+                               "excluded_test_ids": ["prior"]}},
+        "development": {"manifest": "frozen", "bundle": bundle, "pilot": "smart-1x2",
+                        "selected_before_confirmation": True, "independent_groups": 32, "group_sd_upper": 0.03,
+                        "gain_bounds": [0.01, 0.03], "bootstrap_95": [0.001, 0.07],
+                        "time_to_target": {"target": 0.6, "target_set_from_control_before_screening": True,
+                                           "matched_runs": [{"seed": i, "incumbent_seconds": 100 + i,
+                                                             "candidate_seconds": 72 + i} for i in range(3)]}},
+        "serving": {"bundle": bundle, "stateless_released_policy": RELEASED[SERVICE],
+                    "history_replays": [{"legal": [1, 3], "pack_has_duplicates": True, "human_deviation": True,
+                                         "rankings": copy.deepcopy(ranking)} for _ in range(2)],
+                    "budgets": dict.fromkeys(metrics, 1.1),
+                    "measurements": {"incumbent": metrics, "candidate": metrics.copy()}},
+    }  # fmt: skip
+    return spec, bundle, manifest
+
+
+def test_confirmation_precommit_rejects_underpower_leakage_replay_and_speed_failures():
+    from eval_premier import verify_readiness
+
+    spec, bundle, manifest = confirmation_spec()
+    assert verify_readiness(spec, bundle, manifest)["groups_required"] == 71
+    spec["panel"]["groups"] = 70
+    with pytest.raises(ValueError, match="at least 71"):
+        verify_readiness(spec, bundle, manifest)
+    spec["panel"]["groups"] = 100
+    spec["panel"]["exposure"]["fresh_holdout"] = False
+    with pytest.raises(ValueError, match="unused holdout"):
+        verify_readiness(spec, bundle, manifest)
+    spec["panel"]["exposure"]["fresh_holdout"] = True
+    spec["serving"]["history_replays"][0]["rankings"]["service"].reverse()
+    with pytest.raises(ValueError, match="rankings differ"):
+        verify_readiness(spec, bundle, manifest)
+    spec["serving"]["history_replays"][0]["rankings"]["service"].reverse()
+    spec["serving"]["measurements"]["candidate"]["p95_pick_ms"] = 5
+    with pytest.raises(ValueError, match="p95_pick_ms"):
+        verify_readiness(spec, bundle, manifest)
+    spec["serving"]["measurements"]["candidate"]["p95_pick_ms"] = 4
+    spec["endpoint"] = "faster"
+    assert len(verify_readiness(spec, bundle, manifest)["speed"]["time_ratio_by_seed"]) == 3
+    spec["development"]["time_to_target"]["matched_runs"][0]["candidate_seconds"] = None
+    with pytest.raises(ValueError, match="reach the preset target"):
+        verify_readiness(spec, bundle, manifest)
+
+
+def test_confirmation_retains_incumbent_on_unresolved_sensitivity_or_engine_errors():
+    from bolt.premier import confirmation_endpoint
+
+    good = {"independent_groups": 100, "bootstrap_95": [0.001, 0.06], "gain_bounds": [0.02, 0.05],
+            "engine_errors": 0}  # fmt: skip
+    scores = {key: good.copy() for key in ("primary", "raw", "contested", "worst_decile")}
+    assert confirmation_endpoint(scores, "stronger", 100)["decision"] == "eligible"
+    scores["raw"]["gain_bounds"] = [-0.4, 0.5]
+    assert confirmation_endpoint(scores, "stronger", 100)["failures"] == ["raw could reverse the decision"]
+    scores["raw"] = good.copy()
+    scores["primary"]["bootstrap_95"] = [-0.007, 0.03]
+    assert confirmation_endpoint(scores, "stronger", 100)["decision"] == "retain_incumbent"
+    assert confirmation_endpoint(scores, "faster", 100)["decision"] == "eligible"
+    scores["contested"]["engine_errors"] = 1
+    assert confirmation_endpoint(scores, "faster", 100)["decision"] == "retain_incumbent"
+
+
 def test_pairing_draw_retries_caps_and_cached_self_comparison(tmp_path):
     tables = [
         {"id": "a", "seed": 77, "sources": ["x"], "deals": ["deck"]},

@@ -3,6 +3,7 @@
 import argparse
 import json
 from functools import partial
+from math import ceil, isfinite
 from pathlib import Path
 from time import monotonic
 
@@ -10,6 +11,8 @@ from bolt.cards import CardInfo
 from bolt.data import ROOT
 from bolt.play_arena import Catalog, fingerprint
 from bolt.play_runner import MAX_MOVES, MAX_TURNS, run_games, run_parallel
+
+# isort: split
 from bolt.premier import (
     PILOT_V3,
     RELEASED,
@@ -18,6 +21,7 @@ from bolt.premier import (
     TreeMeter,
     atomic_json,
     build_pool_decks,
+    confirmation_endpoint,
     deck_ids,
     draft_pools,
     load_draft_weights,
@@ -56,6 +60,7 @@ def pilot_runner(pilot, pilot_path, *, workers, max_moves, max_turns, trace=Fals
     import bolt_engine
     import torch
 
+    # isort: split
     from bolt.play_identity import engine_revision, load_checkpoint
 
     net = None
@@ -348,6 +353,281 @@ def compare(a):
     return report
 
 
+def verify_readiness(spec, bundle, manifest):
+    """Only development evidence may select the comparison or set the required sample size."""
+    dev = spec["development"]
+    if (
+        dev["bundle"] != bundle
+        or dev["manifest"] != manifest["id"]
+        or dev["pilot"] != "smart-1x2"
+        or dev["selected_before_confirmation"] is not True
+    ):
+        raise ValueError("development evidence does not identify this frozen comparison")
+    panel = spec["panel"]
+    exposure = panel["exposure"]
+    if (
+        exposure["test_array"] != manifest["arrays"]["test"]["sha256"]
+        or not exposure["audit"].strip()
+        or exposure["fresh_holdout"] is not True
+        or exposure["excluded_test_ids"] != manifest["exposure"]["excluded_test_ids"]
+        or manifest["exposure"]["confirmation_opened"]
+    ):
+        raise ValueError("confirmation requires an audited, previously unused holdout")
+    sd = dev["group_sd_upper"]
+    if dev["independent_groups"] < 30 or not isfinite(sd) or not 0 <= sd <= 2:
+        raise ValueError("power requires variance evidence from at least 30 independent development groups")
+    expected = max(30, ceil((2.8 * sd / 0.01) ** 2))
+    if panel["groups"] < expected or panel["deals"] < 1 or panel["seed"] < 0:
+        raise ValueError(f"confirmation requires at least {expected} independent groups and a fixed seeded panel")
+    mode = spec["endpoint"]
+    if mode == "stronger":
+        lo = dev["gain_bounds"][0]
+        lower = dev["bootstrap_95"][0]
+        if not all(isfinite(v) for v in (lo, lower)) or lo < 0.01 or lower <= 0:
+            raise ValueError("development did not select the stronger candidate")
+        speed = None
+    elif mode == "faster":
+        data = dev["time_to_target"]
+        if data["target_set_from_control_before_screening"] is not True or not 0 < data["target"] < 1:
+            raise ValueError("screening must use a development target preset from the control")
+        runs = data["matched_runs"]
+        if len(runs) < 3 or len({r["seed"] for r in runs}) != len(runs):
+            raise ValueError("speed needs at least three distinct matched training seeds")
+        ratios = []
+        for run in runs:
+            old, new = run["incumbent_seconds"], run["candidate_seconds"]
+            if old is None or new is None or not all(isfinite(v) and v > 0 for v in (old, new)):
+                raise ValueError("both arms must reach the preset target on every matched seed")
+            ratios.append(new / old)
+        if max(ratios) > 0.75:
+            raise ValueError("candidate did not reach the development target at least 25% sooner on every seed")
+        speed = {"time_ratio_by_seed": dict(zip((str(r["seed"]) for r in runs), ratios, strict=True)),
+                 "spread": [min(ratios), max(ratios)]}  # fmt: skip
+    else:
+        raise ValueError("endpoint must be stronger or faster")
+    serving = spec["serving"]
+    expected_surfaces = {"simulation", "practice", "redraft", "service"}
+    cases = serving["history_replays"]
+    if (
+        serving["bundle"] != bundle
+        or len(cases) < 2
+        or not any(case["human_deviation"] and case["pack_has_duplicates"] for case in cases)
+        or not serving["stateless_released_policy"] == RELEASED[SERVICE]
+    ):
+        raise ValueError("serving evidence is missing bound history or stateless replays")
+    for case in cases:
+        rankings = case["rankings"]
+        legal = set(case["legal"])
+        if (
+            set(rankings) != expected_surfaces
+            or not legal
+            or any(set(order) != legal or len(order) != len(legal) for order in rankings.values())
+            or any(order != rankings["simulation"] for order in rankings.values())
+        ):
+            raise ValueError("legal replay rankings differ across simulation, practice, redraft and service")
+    budgets = serving["budgets"]
+    measured = serving["measurements"]
+    for metric in ("median_pick_ms", "p95_pick_ms", "peak_rss_mib"):
+        baseline, candidate, ratio = measured["incumbent"][metric], measured["candidate"][metric], budgets[metric]
+        if not all(isfinite(x) and x > 0 for x in (baseline, candidate, ratio)) or candidate > baseline * ratio:
+            raise ValueError(f"candidate exceeded the predeclared serving budget for {metric}")
+    return {"groups_required": expected, "speed": speed}
+
+
+def deployment_paths(spec):
+    paths = {}
+    for arm in ("incumbent", "candidate"):
+        settings = spec["bundles"][arm]
+        paths[arm] = {
+            key: Path(settings[key]).resolve() if settings.get(key) else None
+            for key in ("drafter", "builder", "strength")
+        }
+        if paths[arm]["drafter"] is None or (paths[arm]["strength"] and not paths[arm]["builder"]):
+            raise ValueError("each arm requires a drafter; a strength model requires a standalone builder")
+    return paths
+
+
+def bundle_identity(spec, paths, cards, catalog):
+    identity = {}
+    for arm, files in paths.items():
+        settings = spec["bundles"][arm]
+        ranker = files["strength"] is not None
+        if ranker and (settings["builder_seed"] < 0 or settings["builder_steps"] < 1):
+            raise ValueError("the ranked builder needs a positive proposal count and fixed seed")
+        identity[arm] = {key: file_digest(file) if file else None for key, file in files.items()} | {
+            "builder_seed": settings["builder_seed"] if ranker else None,
+            "builder_steps": settings["builder_steps"] if ranker else None,
+        }
+    return identity | {"catalog": catalog.revision, "card_info": fingerprint(cards.info)}
+
+
+def exclusive_json(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as f:
+        json.dump(content, f, allow_nan=False, indent=2)
+        f.write("\n")
+
+
+def confirmation_builders(spec, paths, cards, catalog, judge):
+    import numpy as np
+
+    # isort: split
+    from train_premier import PairBuilder
+
+    # isort: split
+    from bolt import builder_checkpoint
+
+    allowed = np.asarray([name in catalog.supported for name in cards.names])
+    for arm, files in paths.items():
+        if files["builder"] is None:
+            yield arm, partial(greedy_confirmation_builder, judge=judge, cards=cards)
+            continue
+        model, _ = builder_checkpoint.load(files["builder"], "builder", cards, catalog)
+        ranker = (
+            builder_checkpoint.load(files["strength"], "strength", cards, catalog)[0] if files["strength"] else None
+        )
+        settings = spec["bundles"][arm]
+        yield arm, PairBuilder(model, cards, judge, allowed, ranker, settings.get("builder_seed", 0),
+                               settings.get("builder_steps", 0))  # fmt: skip
+
+
+def greedy_confirmation_builder(pools, tables, *, judge, cards):
+    return build_pool_decks(pools, judge, cards)
+
+
+def confirmation_decks(frozen, tables, models, neighbors, builders, cards, catalog, path, batch):
+    import numpy as np
+    import torch
+
+    # isort: split
+    from bolt.sim import pools_to_counts
+
+    allowed = np.asarray([name in catalog.supported for name in cards.names])
+    result = {}
+    for arm, model in models.items():
+        parts = []
+        for start in range(0, len(tables), batch):
+            group = tables[start : start + batch]
+            pools, log = draft_pools(frozen, "test", group, model, neighbors, greedy=True, compact=True)
+            p = pools[:, 0]
+            taken = log["action"].reshape(len(group), -1) + 1
+            if not (p == taken).all() or not ((log["pack"] == taken.reshape(-1, 1)).any(-1)).all():
+                raise ValueError("confirmation recorded an illegal pick")
+            counts = pools_to_counts(p, cards.n)
+            decks = builders[arm](pools, group)
+            if (
+                (decks < 0).any()
+                or (decks[:, ~allowed] > 0).any()
+                or (counts[:, ~allowed] > 0).any()
+                or (decks.sum(1) != 40).any()
+                or (decks[:, ~cards.basic] > counts[:, ~cards.basic]).any()
+            ):
+                raise ValueError("confirmation produced an illegal or unsupported pool or deck")
+            parts.extend(
+                {"pool": pool, "deck": deck} for pool, deck in zip(pools.tolist(), decks.tolist(), strict=True)
+            )
+        # Rebuild from saved pools with no drafter invocation.
+        atomic_json(path / f"{arm}.json", parts)
+        saved = json.loads((path / f"{arm}.json").read_text())
+        for start in range(0, len(tables), batch):
+            rows = saved[start : start + batch]
+            rebuilt = builders[arm](torch.tensor([r["pool"] for r in rows]), tables[start : start + batch])
+            if not np.array_equal(rebuilt, [r["deck"] for r in rows]):
+                raise ValueError("standalone builder failed saved-pool parity")
+        result[arm] = [deck_ids(row["deck"]) for row in saved]
+    return result
+
+
+def confirm(a):
+    runtime(a.threads)
+    cards, cat = CardInfo(), Catalog.engine()
+    frozen = read_frozen(a.manifest, cat, benchmark=True, verify_test=False)
+    if frozen.manifest["cards"] != cards.names:
+        raise ValueError("confirmation catalog differs from the builder input catalog")
+    spec = json.loads(a.confirmation_spec.read_text())
+    paths = deployment_paths(spec)
+    bundles = bundle_identity(spec, paths, cards, cat)
+    ready = verify_readiness(spec, bundles, frozen.manifest)
+    original = file_digest(a.human)
+    contested = file_digest(a.contested_neighbors)
+    judge_id = file_digest(a.judge)
+    if original != RELEASED["human_model"] or judge_id != RELEASED["judge_b"] or contested == original:
+        raise ValueError("use the released original neighbors and judge, and a distinct contested neighbor checkpoint")
+    runners = {
+        name: pilot_runner(name, a.raw_pilot, workers=a.workers, max_moves=a.max_moves, max_turns=a.max_turns)
+        for name in ("smart-1x2", "raw")
+    }
+    identity = {
+        "schema": "premier-confirm-v1", "manifest": frozen.manifest["id"], "spec": file_digest(a.confirmation_spec),
+        "endpoint": spec["endpoint"], "primary_pilot": "smart-1x2", "acceptable_loss": 0.01,
+        "panel": spec["panel"], "bundles": bundles, "neighbors": {"original": original, "contested": contested},
+        "judge": judge_id, "pilots": {k: v[1] for k, v in runners.items()}, "draft": draft_identity(),
+        "serving_sources": {name: file_digest(ROOT / "src/bolt" / f"{name}.py")
+                            for name in ("practice", "service", "deck_builder", "builder_eval", "builder_checkpoint")},
+        "execution": {"draft_batch": a.draft_batch, "game_batch": a.game_batch, "game_workers": a.workers},
+    }  # fmt: skip
+    identity = json.loads(json.dumps(identity, allow_nan=False))
+    seal = fingerprint(identity)
+    record = {"seal": seal, "identity": identity, "readiness": ready}
+    if a.seal_confirmation:
+        exclusive_json(a.seal_confirmation, record)
+        return record
+    if json.loads(a.run_confirmation.read_text()) != record:
+        raise ValueError("confirmation inputs no longer match the frozen comparison")
+    report_path = a.out / "report.json"
+    if report_path.exists():
+        prior = json.loads(report_path.read_text())
+        if prior["seal"] != seal:
+            raise ValueError("output belongs to another confirmation")
+        if prior["status"] == "complete":
+            return prior
+    models = {arm: load_draft_weights(files["drafter"], cards.n, expected=bundles[arm]["drafter"],
+                                    names=cards.names)[0] for arm, files in paths.items()}  # fmt: skip
+    judge, _ = load_draft_weights(a.judge, cards.n, expected=judge_id, judge=True)
+    builders = dict(confirmation_builders(spec, paths, cards, cat, judge))
+    neighbors = {
+        "original": load_draft_weights(a.human, cards.n, expected=original)[0],
+        "contested": load_draft_weights(a.contested_neighbors, cards.n, expected=contested, names=cards.names)[0],
+    }
+    panel = spec["panel"]
+    tables = frozen.confirmation_panel(seal, panel["groups"], panel["deals"], panel["seed"], output=a.out)
+    field = frozen.field("test")
+    atomic_json(a.out / "tables.json", tables)
+    rollback = {key: str(file) if file else None for key, file in paths["incumbent"].items()}
+    report = record | {"status": "running", "rollback_inputs": rollback, "serving": spec["serving"]}
+    atomic_json(report_path, report)
+    played = {}
+    with Cache(a.out / "games.sqlite3") as cache:
+        for name, neighbor, pilot in (
+            ("primary", "original", "smart-1x2"), ("raw", "original", "raw"),
+            ("contested", "contested", "smart-1x2"),
+        ):  # fmt: skip
+            if neighbor == "contested" or name == "primary":
+                decks = confirmation_decks(frozen, tables, models, neighbors[neighbor], builders, cards, cat,
+                                           a.out / "decks" / neighbor, a.draft_batch)  # fmt: skip
+            run, protocol, _ = runners[pilot]
+            rows = {}
+            for arm, lists in decks.items():
+                jobs = [
+                    leg for table, deck in zip(tables, lists, strict=True) for leg in paired_legs(table, deck, field)
+                ]
+                rows[arm] = play_legs(jobs, run, identity=protocol, cache=cache, batch=a.game_batch)
+            atomic_json(a.out / f"{name}.json", rows)
+            played[name] = rows
+    results = {name: score(rows["candidate"], rows["incumbent"], tables) for name, rows in played.items()}
+    primary = played["primary"]
+    effects = results["primary"]["table_effects"]
+    worst = sorted(tables, key=lambda t: (effects[t["id"]][0], t["id"]))[: ceil(len(tables) / 10)]
+    selected = {row["id"] for row in worst}
+    results["worst_decile"] = score(
+        *([leg for leg in primary[arm] if leg["table"] in selected] for arm in ("candidate", "incumbent")), worst
+    )
+    decision = confirmation_endpoint(results, spec["endpoint"], panel["groups"])
+    report.update(status="complete", scores=results, **decision)
+    atomic_json(report_path, report)
+    return report
+
+
 def add_weights(ap):
     ap.add_argument("--human", type=Path, default=ROOT / "checkpoints/human_model.pt")
     ap.add_argument("--service", type=Path, default=ROOT / "checkpoints/draft/bot_ppo.pt")
@@ -384,6 +664,13 @@ def main():
     ap.add_argument("--draft-batch", type=int, default=4)
     ap.add_argument("--game-batch", type=int, default=32)
     ap.add_argument("--replay", action="store_true", help="replay and record the first played disagreement")
+    confirmation = ap.add_mutually_exclusive_group()
+    confirmation.add_argument(
+        "--seal-confirmation", type=Path, help="freeze a development-selected protocol to a new file"
+    )
+    confirmation.add_argument("--run-confirmation", type=Path, help="run only the previously sealed confirmation")
+    ap.add_argument("--confirmation-spec", type=Path, help="frozen bundle, panel, readiness and serving evidence JSON")
+    ap.add_argument("--contested-neighbors", type=Path, help="checkpoint for the matched contested-lane assessment")
     add_weights(ap)
     add_pilot(ap)
     a = ap.parse_args()
@@ -392,6 +679,12 @@ def main():
     if min(a.threads, a.max_moves, a.max_turns, a.draft_batch, a.game_batch) < 1:
         ap.error("use positive limits and batch sizes")
     a.workers = game_workers(ap, a)
+    if a.seal_confirmation or a.run_confirmation:
+        if a.fixture or a.low_cost or not a.confirmation_spec or not a.contested_neighbors:
+            ap.error("confirmation requires production pilots, a readiness spec, and contested neighbors")
+        result = confirm(a)
+        print(json.dumps({"seal": result["seal"], "decision": result.get("decision", "not_opened")}))
+        return
     report = compare(a)
     print(
         json.dumps(

@@ -340,6 +340,38 @@ def schedule_tables(seed, split, ids, opening_sources, field, deals, *, layout=F
     return out
 
 
+def independent_confirmation_tables(seed, groups, deals, opening_sources, field, *, layout=FOUNDATIONS):
+    by_source = defaultdict(list)
+    for i, source in enumerate(opening_sources):
+        by_source[str(source)].append(i)
+    # Do not treat reuse of the same source, opponent draft, or exact opponent deck as independent.
+    unique_field = {}
+    for key, deck in sorted(field.items()):
+        unique_field.setdefault(tuple(sorted(deck)), key)
+    rng = np.random.default_rng(seed)
+    sources = rng.permutation(sorted(by_source.keys() - field.keys()))
+    opponents = rng.permutation(list(unique_field.values()))
+    width = layout.rounds * layout.seats
+    if len(sources) < groups * width or len(opponents) < groups * deals:
+        raise ValueError("holdout has too few disjoint opening and opponent sources for the frozen sample size")
+    tables = []
+    for group in range(groups):
+        ident = f"confirm-{group:06d}"
+        selected = sources[group * width : (group + 1) * width]
+        selected_opponents = opponents[group * deals : (group + 1) * deals].tolist()
+        selected_packs = [int(rng.choice(by_source[source])) for source in selected]
+        tables.append(
+            {
+                "id": ident,
+                "seed": keyed_seed(seed, ident),
+                "packs": np.reshape(selected_packs, (layout.rounds, layout.seats)).tolist(),
+                "sources": [*selected.tolist(), *selected_opponents],
+                "deals": selected_opponents,
+            }
+        )
+    return tables
+
+
 def freeze(path, draft, games, cards, catalog, *, seed=42, tables=32, deals=4, scope="benchmark", limit=None,
            excluded_ids=()):  # fmt: skip
     if scope not in ("benchmark", "fixture", "limited-prefix") or (scope == "limited-prefix") != (limit is not None):
@@ -494,8 +526,28 @@ class FrozenPremier:
         )
         self._pools = {}
         self._field = {}
+        self._confirmation_open = False
+
+    def confirmation_panel(self, seal, groups, deals, seed, *, output):
+        """Claim the holdout before loading its archive. Only the identical run can resume."""
+        claim = self.path.resolve() / ".confirmation-opened.json"
+        owner = {"seal": seal, "output": str(output.resolve()), "groups": groups, "deals": deals, "seed": seed}
+        try:
+            with claim.open("x") as f:
+                json.dump(owner, f)
+        except FileExistsError:
+            if json.loads(claim.read_text()) != owner:
+                raise ValueError("confirmation panel was already spent on a different run") from None
+        self._confirmation_open = True
+        test = self.manifest["arrays"]["test"]
+        if file_digest(self.path / test["file"]) != test["sha256"]:
+            raise ValueError("confirmation archive changed after freezing")
+        self._load("test")
+        return independent_confirmation_tables(seed, groups, deals, self._pools["test"][1], self._field["test"])
 
     def _load(self, split):
+        if split == "test" and not self._confirmation_open:
+            raise ValueError("test outcomes require a sealed Premier confirmation")
         if split in self._pools:
             return
         obj = self.manifest["arrays"][split]
@@ -519,8 +571,8 @@ class FrozenPremier:
 
     def histories(self, split, batch, *, rng=None, limit=None):
         """Stream full trajectories without permuting picks within a draft."""
-        if split not in ("train", "val") and self.manifest.get("schema") == "premier-transfer-v1":
-            raise ValueError("the transfer selector only opens training and development splits")
+        if split not in ("train", "val"):
+            raise ValueError("this history reader only opens training and development splits")
         shards = self.manifest["arrays"][split]["history"]
         order = range(len(shards)) if rng is None else rng.permutation(len(shards))
         for i in order:
@@ -549,7 +601,7 @@ class FrozenPremier:
         return schedule_tables(seed, "val", ids, self._pools["val"][1], self._field["val"], deals, layout=self.layout)
 
 
-def read_frozen(path, catalog, *, benchmark=False):
+def read_frozen(path, catalog, *, benchmark=False, verify_test=True):
     path = Path(path)
     if path.is_dir():
         path /= "manifest.json"
@@ -572,7 +624,9 @@ def read_frozen(path, catalog, *, benchmark=False):
         or manifest["cards"] != list(catalog.names[: len(manifest["cards"])])
     ):
         raise ValueError("incompatible Premier manifest version, schedule or catalog")
-    for item in manifest["arrays"].values():
+    for split, item in manifest["arrays"].items():
+        if split == "test" and not verify_test:
+            continue
         for arr in (item, *item["history"]):
             file = path.parent / arr["file"]
             if file_digest(file) != arr["sha256"]:
