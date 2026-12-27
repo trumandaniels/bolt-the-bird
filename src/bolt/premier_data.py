@@ -441,6 +441,25 @@ class FrozenPremier:
     def panel(self, split):
         return self.manifest["panel"][split]
 
+    def histories(self, split, batch, *, rng=None, limit=None):
+        """Stream full trajectories without permuting picks within a draft."""
+        shards = self.manifest["arrays"][split]["history"]
+        order = range(len(shards)) if rng is None else rng.permutation(len(shards))
+        for i in order:
+            if limit == 0:
+                break
+            with np.load(self.path / shards[i]["file"], allow_pickle=False) as data:
+                ids, packs, picks = (data[key] for key in ("ids", "packs", "picks"))
+            count = len(ids) if limit is None else min(len(ids), limit)
+            rows = slice(None) if rng is None else rng.permutation(len(ids))
+            for start in range(0, count, batch):
+                ix = slice(start, min(start + batch, count))
+                if rng is not None:
+                    ix = rows[ix]
+                yield ids[ix], packs[ix], picks[ix]
+            if limit is not None:
+                limit -= count
+
     def training_tables(self, seed, ids, deals):
         self._load("train")
         return schedule_tables(seed, "train", ids, self._pools["train"][1], self._field["train"], deals)

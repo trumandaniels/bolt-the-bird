@@ -21,8 +21,8 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from bolt.practice import PracticeDraft
-from bolt.service_view import actions, state
+from .practice import PracticeDraft
+from .service_view import actions, state
 
 SETS = ["FDN"]
 MAX_TURNS, MAX_MOVES = 200, 20_000
@@ -48,14 +48,15 @@ class Kit:
     models: dict = field(default_factory=dict)
     images: dict = field(default_factory=dict)  # card name -> Scryfall "normal" image URL (hotlinked by NL)
     tokens: list = field(default_factory=list)  # assets/FDN_token_images.json: the engine's tokens
+    history_coach: Any = None  # optional prefix policy for sessions that retain observed offers
 
 
 def load_kit() -> Kit:
-    from bolt.cards import CardInfo
-    from bolt.data import ASSETS, ROOT
-    from bolt.judge import DeckJudge
-    from bolt.models import DraftTransformer
-    from bolt.play_net import PlayNet
+    from .cards import CardInfo
+    from .data import ASSETS, ROOT
+    from .judge import DeckJudge
+    from .models import DraftTransformer
+    from .play_net import PlayNet
 
     info = CardInfo()
     ck = ROOT / "checkpoints"
@@ -244,7 +245,7 @@ def create_app(kit: Kit, key: str, max_games: int = 20) -> FastAPI:
             for c in pack:
                 counts[c] = counts.get(c, 0) + 1
             ranked = [{"name": names[c], "score": float(probs[i, c]), "count": n} for c, n in counts.items()]
-            out.append(sorted(ranked, key=lambda x: -x["score"]))
+            out.append(sorted(ranked, key=lambda x: (-x["score"], kit.info.index[x["name"]])))
         return out
 
     def build_many(pools: list[list[int]]) -> list[dict]:
@@ -338,16 +339,14 @@ def create_app(kit: Kit, key: str, max_games: int = 20) -> FastAPI:
         rng = np.random.default_rng(seed)
         with lock:
             others = kit.human if body.drafters == "human" else kit.bolt
-            mine = kit.bolt if body.drafter == "bolt" else kit.human
+            mine = (kit.history_coach or kit.bolt) if body.drafter == "bolt" else kit.human
             d = PracticeDraft(kit.packs, others, mine, kit.info.n, seed)
             while not d.done:
-                probs = np.asarray(d.coach(), dtype=float)
-                # Bolt takes its best card; the human model samples, the way people's picks vary
-                i = (
-                    int(np.argmax(probs))
-                    if body.drafter == "bolt"
-                    else int(rng.choice(len(probs), p=probs / probs.sum()))
-                )
+                if body.drafter == "bolt":
+                    i = None
+                else:
+                    probs = np.asarray(d.coach(), dtype=float)
+                    i = int(rng.choice(len(probs), p=probs / probs.sum()))
                 d.pick(i)
             pools = d.pools()
             seats = list(range(8)) if body.seat == "random" or wanted else [int(body.seat)]
@@ -696,7 +695,8 @@ def create_app(kit: Kit, key: str, max_games: int = 20) -> FastAPI:
             if len(drafts) >= MAX_DRAFTS:
                 drafts.pop(min(drafts, key=lambda k: drafts[k]["used"]))
             did = "d_" + secrets.token_hex(6)
-            drafts[did] = {"draft": PracticeDraft(kit.packs, bots, kit.bolt, kit.info.n, seed), "bots": body.bots,
+            coach = kit.history_coach or kit.bolt
+            drafts[did] = {"draft": PracticeDraft(kit.packs, bots, coach, kit.info.n, seed), "bots": body.bots,
                            "seed": seed, "used": time.time()}  # fmt: skip
             return {"draft_id": did, "seed": seed, "state": draft_state(did)}
 
@@ -753,10 +753,14 @@ def create_app(kit: Kit, key: str, max_games: int = 20) -> FastAPI:
         first = "human" if body.drafters == "human" else "bolt"
         with lock:
             others = kit.bolt if body.drafters == "bolt" else kit.human
-            d = PracticeDraft(kit.packs, others, kit.bolt if first == "bolt" else kit.human, kit.info.n, seed)
+            coach = (kit.history_coach or kit.bolt) if first == "bolt" else kit.human
+            d = PracticeDraft(kit.packs, others, coach, kit.info.n, seed)
             while not d.done:
-                probs = np.asarray(d.coach(), dtype=float)
-                i = int(np.argmax(probs)) if first == "bolt" else int(rng.choice(len(probs), p=probs / probs.sum()))
+                if first == "bolt":
+                    i = None
+                else:
+                    probs = np.asarray(d.coach(), dtype=float)
+                    i = int(rng.choice(len(probs), p=probs / probs.sum()))
                 d.pick(i)
             pools = d.pools()
             decks = build_many(pools)

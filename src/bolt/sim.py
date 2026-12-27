@@ -52,20 +52,42 @@ def forced_picks(pack):
     return ((pack == 0) | (pack == card[..., None])).all(-1), card
 
 
-def _frozen_logits(model, pool, pack, pn, pk, skip_forced):
-    if not skip_forced:
-        return model(pool, pack, pn, pk)
-    import torch
+class DraftSeat:
+    """One replay's per-seat memory. The model itself never owns a game's state."""
 
-    forced, card = forced_picks(pack)
-    free = (~forced).nonzero(as_tuple=True)[0]
-    if len(free) == len(pack):
-        return model(pool, pack, pn, pk)
-    logits = torch.full((len(pack), model.n_cards), -torch.inf, device=pack.device)
-    logits.scatter_(1, card.long()[:, None] - 1, 0.0)
-    if len(free):
-        logits[free] = model(pool[free], pack[free], pn[free], pk[free])
-    return logits
+    def __init__(self, model):
+        self.model = model
+        self.recurrent = getattr(model, "history_mode", None) == "prefix"
+        self.memory = None
+
+    def _score(self, pool, pack, pn, pk, rows=None):
+        if not self.recurrent:
+            return self.model(pool, pack, pn, pk)
+        memory = self.memory
+        if memory is None:
+            memory = self.model.card.weight.new_zeros((len(pack), self.model.history.hidden_size))
+        elif rows is not None:
+            memory = memory[rows]
+        return self.model(pool, pack, pn, pk, memory=memory)
+
+    def scores(self, pool, pack, pn, pk, skip_forced=False):
+        if not skip_forced:
+            return self._score(pool, pack, pn, pk)
+        import torch
+
+        forced, card = forced_picks(pack)
+        free = (~forced).nonzero(as_tuple=True)[0]
+        if len(free) == len(pack):
+            return self._score(pool, pack, pn, pk)
+        logits = torch.full((len(pack), self.model.n_cards), -torch.inf, device=pack.device)
+        logits.scatter_(1, card.long()[:, None] - 1, 0.0)
+        if len(free):
+            logits[free] = self._score(pool[free], pack[free], pn[free], pk[free], free)
+        return logits
+
+    def advance(self, pack, picked, pn, pk):
+        if self.recurrent:
+            self.memory = self.model.advance_memory(self.memory, pack, picked, pn, pk)
 
 
 def opening_packs(split: str) -> np.ndarray:
@@ -130,6 +152,7 @@ def _run_tables(
     import torch
 
     pools = torch.zeros(T, SEATS, ROUNDS * PACK, dtype=torch.int16, device=device)
+    actor, neighbors = DraftSeat(seat0), DraftSeat(others)
     log = {k: [] for k in (*DRAFT_INPUTS, "action", "logits", "old_logp")}
     offers = []
     frozen = opening is not None
@@ -169,9 +192,8 @@ def _run_tables(
             if frozen:
                 pool = pools[:, :, :pos] if compact else pools
                 pack = compact_pack(cur, PACK - k) if compact else cur
-                l0 = _frozen_logits(seat0, pool[:, 0], pack[:, 0], pn[:T], pk[:T], skip_forced)
-                l_other = _frozen_logits(
-                    others,
+                l0 = actor.scores(pool[:, 0], pack[:, 0], pn[:T], pk[:T], skip_forced)
+                l_other = neighbors.scores(
                     pool[:, 1:].reshape(T * (SEATS - 1), pool.shape[-1]),
                     pack[:, 1:].reshape(T * (SEATS - 1), pack.shape[-1]),
                     pn[: T * (SEATS - 1)],
@@ -184,8 +206,9 @@ def _run_tables(
                 if not seat0_greedy:
                     log["logits"].append(l0 / temp)
             else:
-                logits = others(pools.reshape(T * SEATS, -1), cur.reshape(T * SEATS, -1), pn, pk).reshape(T, SEATS, -1)
-                l0 = seat0(pools[:, 0], cur[:, 0], pn[:T], pk[:T])
+                logits = neighbors.scores(pools.reshape(T * SEATS, -1), cur.reshape(T * SEATS, -1), pn, pk)
+                logits = logits.reshape(T, SEATS, -1)
+                l0 = actor.scores(pools[:, 0], cur[:, 0], pn[:T], pk[:T])
                 if seat0_greedy:
                     choice0 = l0.argmax(1)
                 else:
@@ -199,6 +222,17 @@ def _run_tables(
                 sampled = log["logits"][-1]
                 log["old_logp"].append(sampled.log_softmax(-1).gather(1, choice0[:, None]).squeeze(1))
             choice = torch.cat([choice0[:, None], choice], 1)  # (T, 8) card ids
+            if actor.recurrent:
+                actor.advance(cur[:, 0], choice0, pn[:T], pk[:T])
+            if neighbors.recurrent:
+                first_seat = 1 if frozen else 0
+                other_picks = choice[:, first_seat:].reshape(-1)
+                neighbors.advance(
+                    cur[:, first_seat:].reshape(len(other_picks), -1),
+                    other_picks,
+                    pn[: len(other_picks)],
+                    pk[: len(other_picks)],
+                )
             if trace_all:
                 offers.append(cur)
             log["pool"].append(pools[:, 0].clone())

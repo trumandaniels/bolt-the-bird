@@ -388,10 +388,14 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
             raise ValueError(f"checkpoint digest mismatch: {path}")
         f.seek(0)
         state = torch.load(f, map_location="cpu", weights_only=True)
-    model = cls(n).eval()
+    model = cls(n)
+    if not judge and "history_is_prefix" in state:
+        width = state["history.weight_hh_l0"].shape[1]
+        model.configure_history("prefix" if state["history_is_prefix"] else "state", width)
     if not judge and "residual.weight" in state:
         model.configure_updates("residual")
     model.load_state_dict(state)
+    model.eval()
     config = {"n_cards": n, "architecture": cls.__name__}
     if not judge:
         layer = model.encoder.layers[0]
@@ -401,5 +405,6 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
             heads=layer.self_attn.num_heads,
             dropout=layer.dropout.p,
             residual=model.residual is not None,
+            history=model.history_mode,
         )
     return model, {"file": path.name, "sha256": digest, "config": config}

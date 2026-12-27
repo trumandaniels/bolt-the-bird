@@ -5,7 +5,7 @@ from collections import defaultdict
 import torch
 from torch import nn
 
-from .sim import DRAFT_INPUTS, PACK, ROUNDS, forced_picks
+from .sim import DRAFT_INPUTS, PACK, ROUNDS, SEATS, forced_picks
 
 
 def packed_draft_scorer(log, *, cache_model=None):
@@ -27,7 +27,7 @@ def packed_draft_scorer(log, *, cache_model=None):
         by_round[rnd] = packed, features
         local[rows] = torch.arange(len(rows), device=rows.device)
 
-    def score(model, idx):
+    def score(model, idx, memory=None):
         rounds = round_number[idx]
         groups, scores = [], []
         for rnd, (cards, features) in by_round.items():
@@ -35,10 +35,13 @@ def packed_draft_scorer(log, *, cache_model=None):
             if len(pos) == 0:
                 continue
             rows = idx[pos]
+            context = None if memory is None else memory[pos]
             if model is cache_model:
-                logits = model.score_features(*(feature[local[rows]] for feature in features))
+                logits = model.score_features(*(feature[local[rows]] for feature in features), context)
             else:
-                logits = model.packed_scores(cards[local[rows]], round_number[rows], log["pick_number"][rows])
+                logits = model.packed_scores(
+                    cards[local[rows]], round_number[rows], log["pick_number"][rows], memory=context
+                )
             if len(pos) == len(idx):
                 return logits
             groups.append(pos)
@@ -119,6 +122,49 @@ def draft_counts(ids, n_cards):
     return count[:, 1:].reshape(*ids.shape[:-1], n_cards)
 
 
+def draft_sequence(model, offers, picks):
+    """Score complete visible trajectories; the current selection is not part of its input."""
+    pos = torch.arange(offers.shape[1], device=offers.device)
+    before = pos[None, :] < pos[:, None]
+    pools = (picks[:, None, :] + 1).masked_fill(~before, 0)
+    pn = (pos // PACK).expand_as(picks)
+    pk = (pos % PACK).expand_as(picks)
+    inputs = tuple(x.flatten(0, 1) for x in (pools, offers, pn, pk))
+    memory = None
+    if model.history_mode == "prefix":
+        memory = model.prefix_memory(offers, picks, pn, pk).flatten(0, 1)
+    elif model.history_mode == "state":
+        memory = model.state_memory(*inputs)
+    logits = model(*inputs, memory=memory)
+    return logits.reshape(*picks.shape, model.n_cards), pools, memory
+
+
+def history_targets(task, offers, picks, n_cards, *, pools=None, decks=None, labeled=None, horizon=3):
+    """Counts and copy exposures for an auxiliary objective, separate from all actor inputs."""
+    if task == "maindeck":
+        before = draft_counts(pools, n_cards)
+        available = labeled[:, None, None]
+        return torch.minimum(before, decks[:, None]) * available, before * available
+    offered = draft_counts(offers, n_cards)
+    by_round = offered.reshape(len(picks), ROUNDS, PACK, n_cards)
+    target, exposure = torch.zeros_like(by_round), torch.zeros_like(by_round)
+    if task == "wheel":
+        passed = by_round[:, :, :-SEATS].clone()
+        chosen = picks.reshape(len(picks), ROUNDS, PACK)[:, :, :-SEATS, None]
+        passed.scatter_add_(-1, chosen, -torch.ones_like(chosen, dtype=passed.dtype))
+        returned = by_round[:, :, SEATS:]
+        complete = returned.sum(-1) == torch.arange(PACK - SEATS, 0, -1, device=picks.device)
+        full_offer = passed.sum(-1) == torch.arange(PACK - 1, SEATS - 1, -1, device=picks.device)
+        valid = (returned <= passed).all(-1) & complete & full_offer
+        exposure[:, :, :-SEATS] = passed * valid[..., None]
+        target[:, :, :-SEATS] = returned * valid[..., None]
+    elif task == "future":
+        for k in range(1, horizon + 1):
+            target[:, :, :-horizon] += by_round[:, :, k : k + PACK - horizon]
+        exposure[:, :, :-horizon] = 1
+    return target.reshape_as(offered), exposure.reshape_as(offered)
+
+
 def critic_inputs(critic, log, pools, frozen, split, tables, n_cards):
     visible = (
         draft_counts(log["pool"], n_cards) / (ROUNDS * PACK),
@@ -157,13 +203,26 @@ def learn_draft(model, ref, opt, log, reward, args, seed, *, critic=None):
     n = len(log["action"])
     actions = log["action"].long()
     rows = torch.arange(n)
-    batches = list(rows.split(args.minibatch))
+    width = n // len(reward)
+    recurrent = any(getattr(policy, "history_mode", None) == "prefix" for policy in (model, ref))
+    if recurrent:
+        width = PACK * ROUNDS
+        # Recompute each complete prefix with current parameters, not minibatch-stale GRU state.
+        trajectory_rows = rows.reshape(-1, width)
+
+        def split(order):
+            return (trajectory_rows[idx].flatten() for idx in order.split(max(args.minibatch // width, 1)))
+
+        batches = list(split(torch.arange(len(trajectory_rows))))
+    else:
+        batches = list(rows.split(args.minibatch))
     packed = getattr(args, "learner_layout", "padded") == "packed"
     cache_model = model if getattr(args, "capacity", "full") == "residual" else None
     forced = forced_picks(log["pack"])[0] if getattr(args, "skip_forced", False) or critic is not None else None
 
-    def padded(policy, idx):
-        return policy(*(log[key][idx] for key in DRAFT_INPUTS))
+    def padded(policy, idx, memory=None):
+        inputs = (log[key][idx] for key in DRAFT_INPUTS)
+        return policy(*inputs) if memory is None else policy(*inputs, memory=memory)
 
     scorer = packed_draft_scorer(log, cache_model=cache_model) if packed else padded
     ref_scorer = scorer
@@ -172,18 +231,29 @@ def learn_draft(model, ref, opt, log, reward, args, seed, *, critic=None):
             groups = [model.padded_features(*(log[key][idx] for key in DRAFT_INPUTS)) for idx in batches]
             features, pack = (torch.cat(group) for group in zip(*groups, strict=True))
 
-        def scorer(policy, idx):
-            return policy.score_features(features[idx], pack[idx])
+        def scorer(policy, idx, memory=None):
+            return policy.score_features(features[idx], pack[idx], memory)
 
     def score_rows(policy, idx, score):
+        mode = getattr(policy, "history_mode", None)
+        memory = None
+        if mode == "prefix":
+            grouped = idx.reshape(-1, width)
+            memory = policy.prefix_memory(
+                log["pack"][grouped], actions[grouped], log["pack_number"][grouped], log["pick_number"][grouped]
+            ).flatten(0, 1)
+        elif mode == "state":
+            memory = policy.state_memory(*(log[key][idx] for key in DRAFT_INPUTS))
         if not getattr(args, "skip_forced", False):
-            return score(policy, idx)
+            return score(policy, idx, memory)
         free = (~forced[idx]).nonzero(as_tuple=True)[0]
         if len(free) == len(idx):
-            return score(policy, idx)
+            return score(policy, idx, memory)
         logits = torch.full((len(idx), policy.n_cards), -torch.inf)
         logits.scatter_(1, actions[idx, None], 0.0)
-        return logits.index_copy(0, free, score(policy, idx[free])) if len(free) else logits
+        if len(free):
+            logits = logits.index_copy(0, free, score(policy, idx[free], None if memory is None else memory[free]))
+        return logits
 
     value_target = None
     if critic is None:
@@ -214,7 +284,12 @@ def learn_draft(model, ref, opt, log, reward, args, seed, *, critic=None):
     if critic is not None:
         parameters.extend(critic.parameters())
     for _ in range(args.epochs):
-        for idx in torch.randperm(n, generator=gen).split(args.minibatch):
+        batches = (
+            split(torch.randperm(len(trajectory_rows), generator=gen))
+            if recurrent
+            else torch.randperm(n, generator=gen).split(args.minibatch)
+        )
+        for idx in batches:
             logits = score_rows(model, idx, scorer)
             if critic is None:
                 loss, row = ppo_loss(logits, anchor[idx], actions[idx], old[idx], advantage[idx], args.clip, args.kl)

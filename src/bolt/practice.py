@@ -10,13 +10,14 @@ pick, and each pick is logged with what Bolt would have taken, for the review af
 import numpy as np
 import torch
 
-SEATS, ROUNDS, PACK = 8, 3, 14
+from .sim import PACK, PASSING, ROUNDS, SEATS, DraftSeat
 
 
 class PracticeDraft:
     def __init__(self, packs: np.ndarray, bots, coach, n_cards: int, seed: int):
         """packs: (n, 15) real opening packs (card ids + 1, zero-padded)."""
         self.source, self.bots, self.coach_model, self.n_cards, self.seed = packs, bots, coach, n_cards, seed
+        self.bot_seats, self.human_seat = DraftSeat(bots), DraftSeat(coach)
         rng = np.random.default_rng(seed)
         self.packs_by_round = np.stack([packs[rng.choice(len(packs), SEATS, replace=False)] for _ in range(ROUNDS)])
         self.gen = torch.Generator().manual_seed(seed)
@@ -41,41 +42,48 @@ class PracticeDraft:
         """Every seat's picks so far (card ids), in pick order; seat 0 is you."""
         return [[int(c) - 1 for c in seat if c] for seat in self.pool_t]
 
-    def _logits(self, model, seats: slice) -> torch.Tensor:
+    def _coordinates(self, n):
+        return torch.full((n,), self.round, dtype=torch.int8), torch.full((n,), self.pick_number, dtype=torch.int8)
+
+    def _logits(self, policy, seats: slice) -> torch.Tensor:
         n = len(range(*seats.indices(SEATS)))
-        pn = torch.full((n,), self.round, dtype=torch.int8)
-        pk = torch.full((n,), self.pick_number, dtype=torch.int8)
         with torch.no_grad():
-            return model(self.pool_t[seats], self.cur[seats], pn, pk)
+            return policy.scores(self.pool_t[seats], self.cur[seats], *self._coordinates(n))
+
+    def _coach_scores(self):
+        return self._logits(self.human_seat, slice(0, 1))[0].softmax(0)
 
     def coach(self) -> list[float]:
-        """Bolt's probability for each card in your pack, in pack order (copies share it)."""
-        probs = torch.softmax(self._logits(self.coach_model, slice(0, 1))[0], 0)
-        pack = self.human_pack()
+        """Bolt's probability for each slot in pack order (copies share the card's probability)."""
+        probs, pack = self._coach_scores(), self.human_pack()
         return [float(probs[c]) / pack.count(c) for c in pack]
 
-    def pick(self, index: int) -> None:
-        """Take the card at `index` of your pack; the bots pick at the same time, then packs pass."""
+    def pick(self, index: int | None) -> None:
+        """Take a pack slot (or the highest-ranked distinct card for None), then pass the packs."""
         pack = self.human_pack()
-        if self.done or not 0 <= index < len(pack):
+        if self.done or (index is not None and not 0 <= index < len(pack)):
             raise ValueError(f"no card at position {index} in a pack of {len(pack)}")
-        probs = self.coach()
-        top = int(np.argmax(probs))
-        took = pack[index]
+        probs = self._coach_scores()
+        top = int(probs.argmax())
+        took = top if index is None else pack[index]
         self.log.append({
             "position": self.position, "pack": pack, "took": took,
-            "coach_top": pack[top], "coach_prob_took": probs[index] * pack.count(took),
-            "coach_prob_top": probs[top] * pack.count(pack[top]),
+            "coach_top": top, "coach_prob_took": float(probs[took]),
+            "coach_prob_top": float(probs[top]),
         })  # fmt: skip
-        logits = self._logits(self.bots, slice(1, SEATS))
+        logits = self._logits(self.bot_seats, slice(1, SEATS))
         choice = torch.multinomial(torch.softmax(logits, 1), 1, generator=self.gen).squeeze(1)
         choice = torch.cat([torch.tensor([took]), choice])
+        with torch.no_grad():
+            if self.human_seat.recurrent:
+                self.human_seat.advance(self.cur[:1], choice[:1], *self._coordinates(1))
+            if self.bot_seats.recurrent:
+                self.bot_seats.advance(self.cur[1:], choice[1:], *self._coordinates(SEATS - 1))
         match = self.cur == (choice[:, None] + 1)
         first = match & (match.cumsum(-1) == 1)
         self.cur = self.cur.masked_fill(first, 0)
         self.pool_t[:, self.position] = choice + 1
-        direction = 1 if self.round % 2 == 0 else -1
-        self.cur = torch.roll(self.cur, direction, dims=0)
+        self.cur = torch.roll(self.cur, PASSING[self.round], dims=0)
         self.pick_number += 1
         if self.pick_number == PACK:
             self.round, self.pick_number = self.round + 1, 0
@@ -86,8 +94,7 @@ class PracticeDraft:
         """The same table from the same opening packs, with Bolt taking its top pick in your seat."""
         d = PracticeDraft(self.source, self.bots, self.coach_model, self.n_cards, self.seed)
         while not d.done:
-            probs = d.coach()
-            d.pick(int(np.argmax(probs)))
+            d.pick(None)
         return d
 
 

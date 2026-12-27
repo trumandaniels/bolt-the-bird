@@ -7,13 +7,17 @@ python scripts/train.py --model transformer --epochs 3
 import argparse
 import json
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+# isort: split
 from bolt.data import DATA, load_cards, load_picks, subset
 from bolt.evaluate import report
+
+# isort: split
 from bolt.models import MODELS
 
 FIELDS = ["pool", "pack", "pack_number", "pick_number", "pick"]
@@ -43,6 +47,183 @@ def predict(model, t: dict, device, bs=4096) -> np.ndarray:
     return torch.cat(out).numpy()
 
 
+def run_draft_epoch(model, auxiliary, task, episodes, opt, labels, deadline):
+    from bolt import rl, sim
+
+    positions = sim.PACK * sim.ROUNDS
+    metrics = torch.zeros((positions, 3), dtype=torch.float64)
+    calibration = torch.zeros((10, 3), dtype=torch.float64)
+    aux_sum = aux_count = 0.0
+    drafts = 0
+    for ids, packs, choices in episodes:
+        if time.monotonic() >= deadline:
+            return None
+        offers = torch.as_tensor(packs, dtype=torch.long)
+        picks = torch.as_tensor(choices, dtype=torch.long)
+        logits, pools, memory = rl.draft_sequence(model, offers, picks)
+        eligible = ~sim.forced_picks(offers)[0]
+        selected = logits.log_softmax(-1).gather(-1, picks[..., None]).squeeze(-1)
+        loss = -(selected * eligible).sum() / eligible.sum().clamp_min(1)
+        if auxiliary is not None:
+            search = model.card(offers).sum(-2) / sim.PACK
+            label_options = {}
+            if task == "wheel":
+                # The action is revealed only to this conditional target, not to draft_sequence.
+                action = model.card(picks + 1)
+            else:
+                action = model.card(pools).sum(-2) / positions
+                if task == "maindeck":
+                    actual = [labels.get(key) for key in ids]
+                    zero = np.zeros(model.n_cards, dtype=np.uint8)
+                    label_options = {
+                        "pools": pools,
+                        "decks": torch.as_tensor(np.stack([zero if row is None else row for row in actual])),
+                        "labeled": torch.tensor([row is not None for row in actual]),
+                    }
+            context = memory.reshape(*picks.shape, -1)
+            estimate = auxiliary(torch.cat((search, action, context), dim=-1))
+            targets, copies = rl.history_targets(task, offers, picks, model.n_cards, **label_options)
+            if task == "future":
+                terms = copies * F.poisson_nll_loss(estimate, targets, reduction="none")
+            else:
+                terms = copies * F.softplus(estimate) - targets * estimate
+            total, denom = terms.sum(), copies.sum()
+            loss = loss + total / denom.clamp_min(1)
+            aux_sum += total.detach().item()
+            aux_count += denom.item()
+        if not torch.isfinite(loss):
+            raise FloatingPointError("non-finite Premier imitation loss")
+        if opt is not None:
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(opt.param_groups[0]["params"], 1.0, error_if_nonfinite=True)
+            opt.step()
+        with torch.no_grad():
+            confidence, chosen = logits.detach().softmax(-1).max(-1)
+            hits = chosen == picks
+            metrics[:, 0] += eligible.sum(0)
+            metrics[:, 1] += (hits & eligible).sum(0)
+            metrics[:, 2] -= (selected.detach() * eligible).sum(0)
+            bins = (confidence[eligible] * len(calibration)).long().clamp_max(len(calibration) - 1)
+            weights = torch.stack(
+                (torch.ones_like(confidence[eligible]), confidence[eligible], hits[eligible]), 1
+            ).double()
+            calibration.index_add_(0, bins, weights)
+        drafts += len(picks)
+    count, hits, nll = metrics.sum(0).tolist()
+    if not drafts or not count:
+        raise ValueError("need complete draft histories with non-forced decisions")
+    return {
+        "drafts": drafts,
+        "choices": int(count),
+        "accuracy": hits / count,
+        "log_loss": nll / count,
+        "log_loss_by_pick": [nll / n if n else None for n, _, nll in metrics.tolist()],
+        "calibration_error": float((calibration[:, 1] - calibration[:, 2]).abs().sum() / count),
+        "aux_loss": aux_sum / aux_count if aux_count else None,
+        "aux_exposures": int(aux_count),
+    }
+
+
+def premier_imitation(a):
+    from bolt import builder_data, cards, play_arena, premier, premier_data
+
+    start = time.monotonic()
+    deadline = start + a.budget_seconds
+    torch.set_num_threads(a.threads)
+    torch.manual_seed(a.seed)
+    torch.backends.mha.set_fastpath_enabled(False)
+    rng = np.random.default_rng(a.seed)
+    catalog = play_arena.Catalog.engine()
+    frozen = premier_data.read_frozen(a.premier, catalog, benchmark=not a.fixture)
+    names = frozen.manifest["cards"]
+    if a.init:
+        model, initial = premier.load_draft_weights(Path(a.init), len(names))
+        if model.history_mode and a.history_mode != model.history_mode:
+            raise ValueError("initial draft checkpoint uses a different history mode")
+    else:
+        model, initial = MODELS["transformer"](len(names)), None
+    if not model.history_mode:
+        model.configure_history(a.history_mode)
+    auxiliary = None
+    labels = {"train": {}, "val": {}}
+    builder_id = None
+    if a.auxiliary == "maindeck":
+        data = builder_data.read_builder(a.builder_data, cards.CardInfo(), catalog)
+        if data.manifest["premier"] != frozen.manifest["id"]:
+            raise ValueError("deck labels must come from the same Premier histories")
+        builder_id = data.manifest["id"]
+        for split in labels:
+            for ids, _, decks in data.batches(split, 256, with_ids=True):
+                labels[split].update(zip(ids.tolist(), decks, strict=True))
+    parameters = list(model.parameters())
+    if a.auxiliary != "none":
+        auxiliary = torch.nn.Linear(2 * model.card.embedding_dim + model.history.hidden_size, len(names))
+        parameters.extend(auxiliary.parameters())
+    opt = torch.optim.AdamW(parameters, lr=a.lr)
+    out = a.out
+    checkpoint = a.checkpoint
+    if out.exists() or checkpoint.exists():
+        raise ValueError("use a new imitation output and checkpoint")
+    identity = {
+        "manifest": frozen.manifest["id"],
+        "scope": frozen.manifest["scope"],
+        "initial": initial,
+        "history_mode": a.history_mode,
+        "auxiliary": a.auxiliary,
+        "builder_labels": builder_id,
+        "seed": a.seed,
+        "threads": a.threads,
+        "parameters": sum(p.numel() for p in model.parameters()),
+        "budget_seconds": a.budget_seconds,
+        "draft_batch": a.draft_batch,
+        "train_limit": a.draft_limit,
+        "val_limit": a.dev_limit,
+    }
+    history = []
+    best = float("inf")
+    for epoch in range(1, a.epochs + 1):
+        model.train()
+        train = run_draft_epoch(
+            model,
+            auxiliary,
+            a.auxiliary,
+            frozen.histories("train", a.draft_batch, rng=rng, limit=a.draft_limit),
+            opt,
+            labels["train"],
+            deadline,
+        )
+        if train is None:
+            break
+        model.eval()
+        with torch.no_grad():
+            val = run_draft_epoch(
+                model,
+                auxiliary,
+                a.auxiliary,
+                frozen.histories("val", a.draft_batch, limit=a.dev_limit),
+                None,
+                labels["val"],
+                deadline,
+            )
+        if val is None:
+            break
+        if val["log_loss"] < best:
+            best = val["log_loss"]
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            temp = checkpoint.with_suffix(".tmp")
+            torch.save(model.state_dict(), temp)
+            temp.replace(checkpoint)
+        history.append({"epoch": epoch, "train": train, "val": val, "elapsed_seconds": time.monotonic() - start})
+        premier.atomic_json(out, {"identity": identity, "epochs": history, "status": "running"})
+    status = "complete" if len(history) == a.epochs else "budget_reached"
+    premier.atomic_json(
+        out,
+        {"identity": identity, "epochs": history, "status": status, "elapsed_seconds": time.monotonic() - start},
+    )
+    return history
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=list(MODELS), default="mlp")
@@ -53,7 +234,28 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="train on the first N picks only (smoke test)")
     ap.add_argument("--init", default="", help="start from this checkpoint (fine-tuning)")
     ap.add_argument("--name", default="", help="results/checkpoint name (default: the model name)")
+    ap.add_argument("--premier", type=Path, help="ordered Premier freeze instead of legacy pick arrays")
+    ap.add_argument("--history-mode", choices=("prefix", "state"), default="prefix")
+    ap.add_argument("--auxiliary", choices=("none", "wheel", "maindeck", "future"), default="none")
+    ap.add_argument("--builder-data", type=Path)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--checkpoint", type=Path)
+    ap.add_argument("--fixture", action="store_true")
+    ap.add_argument("--draft-batch", type=int, default=4)
+    ap.add_argument("--draft-limit", type=int)
+    ap.add_argument("--dev-limit", type=int)
+    ap.add_argument("--budget-seconds", type=float, default=3600)
+    ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
+    if a.premier:
+        if not a.out or not a.checkpoint or (a.auxiliary == "maindeck" and not a.builder_data):
+            ap.error("Premier imitation needs --out and --checkpoint; maindeck also needs --builder-data")
+        counts = (a.draft_batch, a.threads, a.epochs, a.budget_seconds, a.lr)
+        if min(counts) <= 0 or any(x is not None and x <= 0 for x in (a.draft_limit, a.dev_limit)) or a.seed < 0:
+            ap.error("use positive Premier budgets and counts and a nonnegative seed")
+        premier_imitation(a)
+        return
     name = a.name or a.model
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")

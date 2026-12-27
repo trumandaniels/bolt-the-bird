@@ -1,8 +1,11 @@
+from types import SimpleNamespace
+
 import numpy as np
 import torch
 from conftest import RandomDrafter
 
 from bolt.models import DraftTransformer, to_vocab
+from bolt.rl import draft_sequence, learn_draft
 from bolt.sim import PACK, PASSING, ROUNDS, SEATS, compact_pack, pools_to_counts, run_tables
 
 N = 30
@@ -151,6 +154,45 @@ def test_skip_forced_duplicate_picks_preserves_frozen_sampled_replay():
     lp = replay["logits"].unflatten(0, (2, 42)).flip(0).flatten(0, 1).log_softmax(-1)
     torch.testing.assert_close(lp, log["logits"].log_softmax(-1), rtol=0, atol=0)
     assert skipped[1].eq(2).all()  # all 42 picks for every seat, one copy at a time
+
+
+def test_recurrent_scores_replay_across_rounds_and_forced_picks():
+    torch.manual_seed(12)
+    actor = DraftTransformer(N, d=8, layers=1, heads=2).eval()
+    actor.configure_history("prefix", width=8)
+    opening = np.broadcast_to(one_pack(), (2, ROUNDS, SEATS, PACK + 1)).copy()
+    opening[1, 0] = 2
+    opening[1, 0, :, -1] = 0
+    pools, log = run_tables(
+        None, 2, actor, actor, "cpu", None, opening=opening, table_seeds=[8, 9], compact=True, skip_forced=True
+    )
+    offers, picks = log["pack"].reshape(2, 42, -1), log["action"].reshape(2, 42)
+    with torch.no_grad():
+        scores, _, _ = draft_sequence(actor, offers, picks)
+    expected = log["logits"].reshape_as(scores).log_softmax(-1)
+    torch.testing.assert_close(scores.log_softmax(-1), expected, atol=2e-6, rtol=1e-5)
+    assert pools[1, 0, :14].tolist() == [2] * 14
+    # An unpicked card from a past offer is information not contained in the current pool.
+    altered = offers.clone()
+    unused = (altered[0, 0] != picks[0, 0] + 1).nonzero()[0]
+    altered[0, 0, unused] = 27
+    with torch.no_grad():
+        replay, _, _ = draft_sequence(actor, altered, picks)
+    assert not torch.equal(scores[0, 1], replay[0, 1])
+    torch.testing.assert_close(scores[1], replay[1], atol=0, rtol=0)
+    # Changing a future offer cannot affect this decision.
+    altered = offers.clone()
+    altered[0, 24, 0] = 25
+    with torch.no_grad():
+        replay, _, _ = draft_sequence(actor, altered, picks)
+    torch.testing.assert_close(scores[:, :24], replay[:, :24], atol=0, rtol=0)
+    # The recurrent learner must recompute these same prefixes, even when a minibatch
+    # is smaller than one draft and singleton actor rows are skipped.
+    before = actor.history.weight_ih_l0.detach().clone()
+    args = SimpleNamespace(epochs=1, minibatch=7, clip=0.2, kl=0.05, learner_layout="packed", skip_forced=True)
+    ref = DraftTransformer(N, d=8, layers=1, heads=2).eval()
+    learn_draft(actor, ref, torch.optim.SGD(actor.parameters(), lr=0.1), log, np.array([0.75, 0.25]), args, seed=8)
+    assert not torch.equal(actor.history.weight_ih_l0, before)
 
 
 def test_compact_token_scores_log_probabilities_and_gradients():

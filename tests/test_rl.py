@@ -1,8 +1,12 @@
+import numpy as np
 import torch
 
+# isort: split
 from bolt.judge import DeckJudge
+
+# isort: split
 from bolt.models import DraftTransformer
-from bolt.rl import masked_kl, packed_draft_scorer
+from bolt.rl import history_targets, masked_kl, packed_draft_scorer
 
 INF = float("-inf")
 
@@ -64,6 +68,62 @@ def test_judge_win_rate_is_a_probability_and_ignores_pilot_skill():
     wr = judge.win_rate(decks)
     assert ((wr > 0) & (wr < 1)).all()
     assert wr[0] == wr[2]  # same deck, same score: skill is held fixed inside win_rate
+
+
+def test_wheel_returns_respect_copies_missing_pairs_and_round_boundaries():
+    offers = torch.zeros((1, 42, 15), dtype=torch.long)
+    for pos in range(42):
+        offers[0, pos, : 14 - pos % 14] = 1
+    offers[0, 0, :2] = 2
+    offers[0, 8, 0] = 2
+    offers[0, 9, 0] = 3  # impossible returning card
+    offers[0, 10, 0] = 0  # incomplete return
+    picks = torch.zeros((1, 42), dtype=torch.long)
+    picks[0, 0] = 1
+    returned, passed = history_targets("wheel", offers, picks, 3)
+    assert returned[0, 0].tolist() == [5, 1, 0] and passed[0, 0].tolist() == [12, 1, 0]
+    assert not passed[0, 1:3].any() and not returned[0, 1:3].any()
+    assert not passed[0, 6:14].any() and passed[0, 14, 0] == 13
+    future, mask = history_targets("future", offers, picks, 3)
+    assert future[0, 0, 0] == 13 + 12 + 11
+    assert not mask[0, 11:14].any() and mask[0, 14].all()
+
+
+def test_maindeck_auxiliary_masks_missing_labels_and_fits_complete_drafts():
+    from train import run_draft_epoch
+
+    torch.manual_seed(0)
+    model = DraftTransformer(3, d=8, layers=1, heads=2)
+    model.configure_history("prefix", width=4)
+    aux = torch.nn.Linear(20, 3)
+    packs = np.tile([1, 1, 2, 0], (2, 42, 1))
+    picks = np.zeros((2, 42), dtype=np.int64)
+    params = [*model.parameters(), *aux.parameters()]
+    opt = torch.optim.Adam(params, lr=0.01)
+    observed = torch.as_tensor(packs)
+    pool = torch.ones((2, 42, 42), dtype=torch.long)
+    target, exposure = history_targets(
+        "maindeck",
+        observed,
+        torch.as_tensor(picks),
+        3,
+        pools=pool,
+        decks=torch.tensor([[2, 0, 0], [4, 0, 0]]),
+        labeled=torch.tensor([True, False]),
+    )
+    assert target[0, 0, 0] == 2
+    assert not target[1].any() and not exposure[1].any()
+    report = run_draft_epoch(
+        model,
+        aux,
+        "maindeck",
+        [(["known", "missing"], packs, picks)],
+        opt,
+        {"known": np.array([2, 0, 0])},
+        float("inf"),
+    )
+    assert report["aux_exposures"] == sum(range(42))
+    assert report["choices"] == 84 and torch.isfinite(model.history.weight_ih_l0.grad).all()
 
 
 # ---------------------------------------------------------------- PPO

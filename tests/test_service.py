@@ -64,6 +64,41 @@ def test_a_single_pick_ranks_the_whole_pack(client, names):
     assert ranked == sorted(ranked, key=lambda x: -x["score"])
 
 
+def test_recurrent_coach_is_only_used_for_history_bearing_sessions(cards):
+    import numpy as np
+
+    # isort: split
+    from bolt import models, service
+
+    pool_only = models.DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    coach = models.DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    coach.configure_history("prefix", width=8)
+    events = []
+    hook = coach.history.register_forward_hook(lambda model, args, value: events.append(args[0].shape))
+    opening = np.tile(np.r_[np.arange(1, 15), 0], (8, 1))
+    kit = service.Kit(cards, pool_only, pool_only, None, opening, None, history_coach=coach)
+    try:
+        with TestClient(create_app(kit, key="test-key")) as session:
+            pack = [cards.names[2], cards.names[1], cards.names[2]]
+            pick = session.post(
+                "/v1/draft/pick",
+                headers=KEY,
+                json={"set": "FDN", "pack": pack, "pool": [], "pack_number": 1, "pick_number": 1, "bot": "bolt"},
+            )
+            assert pick.status_code == 200 and not events
+            assert {row["name"]: row["count"] for row in pick.json()["ranked"]} == {pack[0]: 2, pack[1]: 1}
+            draft = session.post("/v1/draft", headers=KEY, json={"set": "FDN", "seed": 7, "bots": "human"}).json()
+            first = draft["state"]["pack"][-1]
+            picked = session.post(
+                f"/v1/draft/{draft['draft_id']}/pick", headers=KEY, json={"version": 0, "id": first["id"]}
+            )
+            assert picked.status_code == 200
+            assert picked.json()["pool"][0]["card_id"] == first["card_id"]
+            assert len(events) == 1 and events[0][:2] == (1, 1)
+    finally:
+        hook.remove()
+
+
 def test_unknown_names_are_named_never_dropped(client, names):
     seats = [{"seat": 2, "pack": [names[0], "Black Lotus"], "pool": ["Not A Card"], "pack_number": 1, "pick_number": 1}]
     r = client.post("/v1/draft/picks", headers=KEY, json={"set": "FDN", "bot": "bolt", "seats": seats})
