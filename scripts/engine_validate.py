@@ -20,18 +20,26 @@ The drafted decks are cached in data/engine_decks_<tables>.json (drafting takes 
 
 import argparse
 import json
+import sys
 import time
+from pathlib import Path
 
 import bolt_engine as be
 import numpy as np
 import torch
 
+# isort: split
 from bolt.cards import CardInfo
 from bolt.data import ROOT
 from bolt.deckbuild import build_decks
 from bolt.judge import DeckJudge
-from bolt.models import DraftTransformer
-from bolt.sim import opening_packs, pools_to_counts, run_tables
+from bolt.play_arena import Catalog
+from bolt.premier import RELEASED, atomic_json, build_pool_decks, deck_ids, load_draft_weights
+from bolt.sim import keyed_seed, opening_packs, pools_to_counts, run_tables
+
+# isort: split
+from bolt.models import DraftTransformer, PoolMLP
+from bolt.premier_data import file_digest, read_frozen
 
 CK = ROOT / "checkpoints"
 SEED = 12345  # the RL evaluation's tables
@@ -189,5 +197,139 @@ def main():
     print(json.dumps({k: res[k] for k in ("judge_b", "head_to_head", "gauntlet")}, indent=2))
 
 
+def _field_panel(frozen, n):
+    # Each development draft supplies at most one booster OR one opponent, never both.
+    rng = np.random.default_rng(SEED)
+    field = frozen.field("val")
+    with np.load(frozen.path / frozen.manifest["arrays"]["val"]["file"]) as data:
+        ids = data["opening_ids"]
+    indices = {}
+    for i in rng.permutation(len(ids)):
+        if ids[i] not in field:
+            indices.setdefault(ids[i], i)
+    if len(indices) < 24 * n or len(field) < n:
+        raise ValueError("not enough independent development drafts for these tables")
+    packs = frozen.packs("val")[list(indices.values())[: 24 * n]].reshape(n, 3, 8, 15)
+    opponents = [field[k] for k in rng.choice(sorted(field), n, replace=False)]
+    return packs, opponents
+
+
+def _played(decks, opponents, deals):
+    jobs, seats = [], []
+    for i, (deck, opponent) in enumerate(zip(decks, opponents, strict=True)):
+        for j in range(deals):
+            seed = keyed_seed(SEED, "transfer", i, j)
+            seat = seed % 2
+            pair = (opponent, deck) if seat else (deck, opponent)
+            for first in (0, 1):
+                jobs.append((*pair, seed, first))
+                seats.append(seat)
+    outcomes = be.play_games(jobs, pilot="baseline", threads=4)
+    bounds = []
+    for (result, _), seat in zip(outcomes, seats, strict=True):
+        if result in ("p0", "p1"):
+            win = int(result == f"p{seat}")
+            bounds.append((win, win))
+        elif result in ("draw", "timeout"):
+            bounds.append((0, 1))
+        else:
+            raise RuntimeError(f"unscorable engine result: {result}")
+    return np.array(bounds).reshape(len(decks), 2 * deals, 2)
+
+
+def _field_summary(results):
+    # First bound every unscored leg adversarially, then resample paired tables and training seeds.
+    scores = {}
+    for name, games in results.items():
+        games = np.stack(games)
+        scores[name] = games.mean(2)
+        results[name] = {
+            "legs": int(games[..., 0].size),
+            "unresolved": int((games[..., 0] != games[..., 1]).sum()),
+            "win_bounds": scores[name].mean((0, 1)).tolist(),
+        }
+    rng = np.random.default_rng(SEED)
+    for name in ("id", "scratch"):
+        delta = scores["transfer"] - scores[name][:, :, ::-1]
+        seeds, tables, _ = delta.shape
+        samples = []
+        for _ in range(2000):
+            ix = rng.integers(seeds, size=seeds)
+            panel = rng.integers(tables, size=tables)
+            samples.append(delta[ix][:, panel].mean((0, 1)))
+        low, high = np.quantile(samples, [0.025, 0.975], axis=0)
+        results[f"vs_{name}"] = {
+            "gain_bounds": delta.mean((0, 1)).tolist(),
+            "gain_by_seed": delta.mean(1).tolist(),
+            "gain_95": [low[0], high[1]],
+        }
+    return results
+
+
+def transfer():
+    ap = argparse.ArgumentParser(description="Play saved FDN transfer drafters against independent development decks.")
+    ap.add_argument("--run", type=Path, required=True, help="output of train.py transfer --save")
+    ap.add_argument("--frozen", type=Path, required=True, help="frozen Premier benchmark")
+    ap.add_argument("--judge", type=Path, default=CK / "judge_b.pt")
+    ap.add_argument("--tables", type=int, default=192)
+    ap.add_argument("--deals", type=int, default=4, help="paired deals against one field deck per table")
+    a = ap.parse_args(sys.argv[2:])
+    if min(a.tables, a.deals) < 1:
+        ap.error("positive tables and deals required")
+    torch.set_num_threads(2)
+    picks = json.loads((a.run / "picks.json").read_text())
+    config = picks["config"]
+    cards = CardInfo()
+    frozen = read_frozen(a.frozen, Catalog.engine(), benchmark=True)
+    if cards.names != picks["inputs"]["FDN"]["cards"] or cards.names != frozen.manifest["cards"]:
+        raise ValueError("experiment and simulator card orders differ")
+    judge, _ = load_draft_weights(a.judge, cards.n, expected=RELEASED["judge_b"], judge=True)
+    opening, opponents = _field_panel(frozen, a.tables)
+    streams = [keyed_seed(SEED, "table", i) for i in range(a.tables)]
+
+    def policy(seed, budget, name):
+        model = PoolMLP(cards.n, d=32)
+        model.load_state_dict(
+            torch.load(a.run / f"FDN-{seed}-{budget}-{name}.pt", weights_only=True, map_location="cpu")
+        )
+        return model.eval()
+
+    # Fix the same target-trained ID drafter in the seven other seats for every comparison.
+    neighbors = policy(config["seeds"][0], config["budgets"][-1], "id")
+    report = {
+        "manifest": frozen.manifest["id"],
+        "tables": a.tables,
+        "deals": a.deals,
+        "engine": file_digest(be.__file__),
+        "pilot": "baseline",
+        "results": {},
+    }
+    for budget in dict.fromkeys((config["budgets"][0], config["budgets"][-1])):
+        results = {name: [] for name in ("id", "scratch", "transfer")}
+        for seed in config["seeds"]:
+            for name in results:
+                pools, _ = run_tables(
+                    None,
+                    a.tables,
+                    policy(seed, budget, name),
+                    neighbors,
+                    "cpu",
+                    None,
+                    seat0_greedy=True,
+                    opening=opening,
+                    table_seeds=streams,
+                    compact=True,
+                )
+                decks = [deck_ids(d) for d in build_pool_decks(pools, judge, cards)]
+                results[name].append(_played(decks, opponents, a.deals))
+            print(budget, seed, "played", flush=True)
+        report["results"][budget] = _field_summary(results)
+        atomic_json(a.run / "field.json", report)
+        print(budget, report["results"][budget], flush=True)
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["transfer"]:
+        transfer()
+    else:
+        main()

@@ -42,9 +42,10 @@ def _header(path):
         return next(csv.reader(stream, strict=True))
 
 
-def _chunks(path, header, columns, counts, limit, scope, *, count_rows=None):
-    extra = list(FORMAT) if scope != "fixture" else []
-    format_values = list(FORMAT.values()) if extra else []
+def _chunks(path, header, columns, counts, limit, scope, *, count_rows=None, expansion="FDN"):
+    expected = {**FORMAT, "expansion": expansion}
+    extra = list(expected) if scope != "fixture" else []
+    format_values = list(expected.values()) if extra else []
     nmeta = len(columns)
     if len(header) != len(set(header)) or set(columns + counts + extra) - set(header):
         raise ValueError(f"duplicate or missing column in {path}")
@@ -139,14 +140,14 @@ def _shard(root, split, part, batch):
     return {"file": file, "drafts": len(ids), "sha256": file_digest(root / file)}
 
 
-def _drafts(path, root, cards, scope, limit, excluded_ids):
+def _drafts(path, root, cards, scope, limit, excluded_ids, *, expansion="FDN", on_history=None):
     pack_cols = [f"pack_card_{card}" for card in cards]
     pool_cols = [f"pool_{card}" for card in cards]
     columns = ["draft_id", "draft_time", "rank", "pack_number", "pick_number", "pick"]
     header = _header(path)
     if [col for col in header if col.startswith("pack_card_")] != pack_cols:
         raise ValueError("draft CSV card order does not match the model catalog")
-    chunks = _chunks(path, header, columns, pack_cols + pool_cols, limit, scope)
+    chunks = _chunks(path, header, columns, pack_cols + pool_cols, limit, scope, expansion=expansion)
     idx = {card: i for i, card in enumerate(cards)}
     by_split = {part: ([], [], []) for part in SPLITS}
     drafts = defaultdict(list)
@@ -163,32 +164,42 @@ def _drafts(path, root, cards, scope, limit, excluded_ids):
         if dates:
             first = min(first or dates[0], min(dates))
             last = max(last or dates[0], max(dates))
+        if on_history is not None and part == "test":
+            return
         if part == "test" and key in excluded_ids:
             metrics["prior_exposure"] += 1
             return
         rnd, pick = meta[:, 2].astype(int), meta[:, 3].astype(int)
         size = packs.sum(1)
-        valid = (rnd >= 0) & (rnd < ROUNDS) & (pick >= 0) & (pick < PACK)
-        valid &= (size == PACK - pick) & (packs >= 0).all(1)
-        ids, rounds, opening = by_split[part]
-        for r in range(ROUNDS):
-            rows = np.flatnonzero((rnd == r) & (pick == 0))
-            if len(rows) == 1 and valid[rows[0]]:
-                ids.append(key)
-                rounds.append(r)
-                opening.append(np.repeat(np.arange(1, len(cards) + 1, dtype=np.int16), packs[rows[0]]))
-                metrics["opening_packs"] += 1
-        pos = rnd * PACK + pick
-        if len(pos) != POSITIONS or not valid.all():
+        # Cross-set histories may have shorter packs (e.g. EOE has 13). Frozen FDN
+        # simulation always requires exactly PACK, even for a partial draft.
+        width = PACK if on_history is None else len(meta) // ROUNDS
+        if not 1 < width <= PACK:
             metrics["incomplete_or_invalid_offer"] += 1
             return
-        order = slice(None) if np.array_equal(pos, np.arange(POSITIONS)) else np.argsort(pos)
-        if not np.array_equal(pos[order], np.arange(POSITIONS)):
+        valid = (rnd >= 0) & (rnd < ROUNDS) & (pick >= 0) & (pick < width)
+        valid &= (size == width - pick) & (packs >= 0).all(1)
+        if on_history is None:
+            ids, rounds, opening = by_split[part]
+            for r in range(ROUNDS):
+                rows = np.flatnonzero((rnd == r) & (pick == 0))
+                if len(rows) == 1 and valid[rows[0]]:
+                    ids.append(key)
+                    rounds.append(r)
+                    opening.append(np.repeat(np.arange(1, len(cards) + 1, dtype=np.int16), packs[rows[0]]))
+                    metrics["opening_packs"] += 1
+        pos = rnd * width + pick
+        positions = np.arange(ROUNDS * width)
+        if len(pos) != len(positions) or not valid.all():
+            metrics["incomplete_or_invalid_offer"] += 1
+            return
+        order = slice(None) if np.array_equal(pos, positions) else np.argsort(pos)
+        if not np.array_equal(pos[order], positions):
             metrics["incomplete_or_invalid_offer"] += 1
             return
         chosen = np.array([idx.get(c, -1) for c in meta[order, 4]], dtype=np.int16)
         packs, pools = packs[order], pools[order]
-        if (chosen < 0).any() or (packs[np.arange(POSITIONS), chosen] <= 0).any():
+        if (chosen < 0).any() or (packs[positions, chosen] <= 0).any():
             metrics["illegal_pick"] += 1
             return
         # Each logged pool must equal the prior pool plus exactly the prior selected copy.
@@ -197,7 +208,7 @@ def _drafts(path, root, cards, scope, limit, excluded_ids):
             pools[0].any()
             or (delta < 0).any()
             or not (delta.sum(1) == 1).all()
-            or not (delta[np.arange(POSITIONS - 1), chosen[:-1]] == 1).all()
+            or not (delta[positions[:-1], chosen[:-1]] == 1).all()
         ):
             metrics["pool_mismatch"] += 1
             return
@@ -206,11 +217,23 @@ def _drafts(path, root, cards, scope, limit, excluded_ids):
         counts = packs[rows, cols]
         rows = np.repeat(rows, counts)
         tokens = np.repeat(cols + 1, counts)
-        offsets = np.searchsorted(rows, np.arange(POSITIONS))
-        offers[rows, np.arange(len(rows)) - offsets[rows]] = tokens
+        offsets = np.searchsorted(rows, positions)
+        slots = np.arange(len(rows)) - offsets[rows]
+        if width != PACK:
+            # Keep the same round/position embeddings. Missing picks (-1) map to
+            # padding token 0, so they contribute neither a card nor a decision.
+            aligned = positions + (positions // width) * (PACK - width)
+            padded = np.full(POSITIONS, -1, dtype=np.int16)
+            padded[aligned] = chosen
+            chosen = padded
+            rows = aligned[rows]
+        offers[rows, slots] = tokens
+        metrics["complete"] += 1
+        if on_history is not None:
+            on_history(part, offers, chosen)
+            return
         batch = drafts[part]
         batch.append((key, offers, chosen, np.asarray(meta[order, 1], dtype="U8")))
-        metrics["complete"] += 1
         if len(batch) == SHARD:
             shards[part].append(_shard(root, part, len(shards[part]), batch))
             batch.clear()
@@ -221,6 +244,23 @@ def _drafts(path, root, cards, scope, limit, excluded_ids):
         if batch:
             shards[part].append(_shard(root, part, len(shards[part]), batch))
     return by_split, shards, stats, [first, last]
+
+
+def draft_histories(path, expansion, limit):
+    """Complete train/development drafts for pick experiments, without a game catalog."""
+    cards = [name.removeprefix("pack_card_") for name in _header(path) if name.startswith("pack_card_")]
+    rows = {"train": [], "val": []}
+
+    def collect(part, offers, picks):
+        rows[part].append((offers, picks))
+
+    _, _, counts, dates = _drafts(
+        path, None, cards, "limited-prefix", limit, set(), expansion=expansion, on_history=collect
+    )
+    if not all(rows.values()):
+        raise ValueError(f"{expansion}: need complete training and development drafts")
+    histories = {part: tuple(map(np.stack, zip(*batch, strict=True))) for part, batch in rows.items()}
+    return cards, histories, {"counts": counts, "dates": dates, "sha256": file_digest(path)}
 
 
 def _field(path, cards, catalog, scope, limit, excluded_ids):
