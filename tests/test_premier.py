@@ -27,6 +27,8 @@ from bolt import rl
 # isort: split
 from bolt.data import ROOT, split_of
 from bolt.play_arena import Catalog
+
+# isort: split
 from bolt.premier_data import freeze, read_frozen, schedule_tables
 
 # isort: split
@@ -495,6 +497,106 @@ def test_all_forced_adam_update_keeps_momentum_and_resumes(tmp_path):
     rl.learn_draft(resumed, ref, resumed_opt, forced, reward, args, seed=16)
     torch.testing.assert_close(resumed.state_dict(), policy.state_dict(), rtol=0, atol=0)
     torch.testing.assert_close(resumed_opt.state_dict()["state"], opt.state_dict()["state"], rtol=0, atol=0)
+
+
+def test_factorial_premier_distinguishes_pair_improvement_from_single_components():
+    tables = [{"id": name, "seed": i, "sources": [name], "deals": ["deck"]} for i, name in enumerate("abcd")]
+    field = {"deck": (0,) * 40}
+
+    def play(jobs):
+        return [
+            {"result": f"p{first}" if max(a if first == 0 else b) > 0 else f"p{1 - first}"}
+            for a, b, _, first, _ in jobs
+        ]
+
+    def arm(card):
+        return [leg for table in tables for leg in paired_legs(table, (card,) * 40, field)]
+
+    old, new = arm(0), arm(1)
+    rows = play_legs(old + old + old + new, play, identity="fixture")
+    n = len(old)
+    effects = trainer.factorial_effects(
+        {k: rows[i * n : (i + 1) * n] for i, k in enumerate(("old", "builder", "drafter", "both"))},
+        tables,
+    )
+    assert effects["both"]["gain"] == 0.5 and effects["both"]["development_gain_supported"]
+    assert effects["builder"]["gain"] == effects["drafter"]["gain"] == 0
+    assert effects["interaction"]["gain_bounds"] == [0.5, 0.5]
+
+
+@pytest.mark.parametrize("schedule", ("alternating", "joint"))
+def test_pair_schedule_uses_appropriate_reward_builder_and_retains_rollback(tmp_path, monkeypatch, cards, schedule):
+    from bolt import deck_builder
+
+    catalog = Catalog(tuple(cards.names), frozenset(cards.names))
+    actor = torch.nn.Linear(1, 1)
+    builds = deck_builder.DeckBuilder(cards, d=8, layers=1, heads=2)
+    original = builds.keep.weight.detach().clone()
+    builder = trainer.PairBuilder(builds, cards, None, np.ones(cards.n, dtype=bool), None, 1, 0)
+    calls = []
+
+    def tables(seed, ids, deals):
+        return [{"id": key} for key in ids]
+
+    frozen = SimpleNamespace(
+        manifest={"id": "fixture", "scope": "fixture"}, training_tables=tables, development_tables=tables
+    )
+    args = SimpleNamespace(
+        out=tmp_path / "report.json",
+        cache=tmp_path / "cache.sqlite",
+        seed=13,
+        budget_seconds=60,
+        pair_schedule=schedule,
+        iters=1,
+        pair_dev_tables=2,
+        pair_dev_deals=1,
+        tables=2,
+        train_games=2,
+        builder_lr=0.01,
+    )
+    pool = torch.ones((2, 8, 42), dtype=torch.long)
+    monkeypatch.setattr(trainer, "draft_pools", lambda *a, **k: (pool, None))
+
+    def prefs(_, batch, *a):
+        calls.append(batch[0]["id"])
+        return {"n": len(batch)}
+
+    def fit(build, _, data, __):
+        with torch.no_grad():
+            build.model.keep.weight.add_(1)
+        return data
+
+    def update(*a, builder, tables, after_collection, **k):
+        calls.append(tables[0]["id"])
+        if schedule == "joint":
+            torch.testing.assert_close(builder.model.keep.weight, original)
+            after_collection(pool, tables, builder(pool, tables), None)
+            torch.testing.assert_close(builder.model.keep.weight, original)
+        else:
+            assert after_collection is None
+            torch.testing.assert_close(builder.model.keep.weight, original + 1)
+        return {"trained_tables": 2}
+
+    def evaluate(_, batch, old, new, *a):
+        calls.append(batch[0]["id"])
+        return {key: {"development_gain_supported": old is new} for key in ("both", "builder", "drafter")}, {}
+
+    monkeypatch.setattr(trainer, "builder_preferences", prefs)
+    monkeypatch.setattr(trainer, "fit_builder_preferences", fit)
+    monkeypatch.setattr(trainer, "collect_update", update)
+    monkeypatch.setattr(trainer, "evaluate_pair", evaluate)
+    checkpoint_dir = tmp_path / "weights"
+    trainer.pair_experiment(
+        args, trainer.monotonic(), SimpleNamespace(peak_mib=0), {}, checkpoint_dir, frozen, actor,
+        None, None, None, cards, catalog, None, {}, builder, None, None,
+    )  # fmt: skip
+    report = json.loads(args.out.read_text())
+    assert report["status"] == "development_gate" and not report["rounds"][0]["accepted"]
+    assert Path(report["last_validated_pair"]["builder"]["file"]) == checkpoint_dir / "initial" / "builder.pt"
+    if schedule == "joint":
+        assert calls == ["pair-actor-1-0", "pair-actor-1-0", "pair-1-factorial-0"]
+    else:
+        assert calls == ["pair-builder-1-0", "pair-1-builder-0", "pair-actor-1-0", "pair-1-factorial-0"]
 
 
 def test_clear_decline_uses_paired_conservative_bounds():

@@ -3,6 +3,8 @@
 import argparse
 import json
 from collections import Counter
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -80,15 +82,18 @@ def collect_update(
     compact=True,
     builder=None,
     critic=None,
+    tables=None,
+    after_collection=None,
 ):
     import torch
 
     # isort: split
     from bolt import rl
 
-    tables = frozen.training_tables(
-        args.seed, [f"update-{iteration}-{i}" for i in range(args.tables)], args.train_games
-    )
+    if tables is None:
+        tables = frozen.training_tables(
+            args.seed, [f"update-{iteration}-{i}" for i in range(args.tables)], args.train_games
+        )
     pools, log = phase(
         "draft",
         draft_pools,
@@ -121,6 +126,8 @@ def collect_update(
     game_stats = {}
     rows = phase("games", play_legs, jobs, play, stats=game_stats, fail_on_error=True)
     kept, rewards, outcomes = training_rewards(rows, tables)
+    if after_collection is not None:
+        after_collection(pools, tables, counts, rows)
     learner = None
     if len(kept) >= 2:
         if len(kept) != len(tables):
@@ -223,9 +230,44 @@ def clear_decline(current, best, groups):
     return interval is not None and interval[1] < 0
 
 
+@dataclass
+class PairBuilder:
+    model: object
+    cards: CardInfo
+    judge: object
+    allowed: np.ndarray
+    ranker: object
+    seed: int
+    steps: int
+
+    def __call__(self, pools, tables):
+        from bolt import builder_eval, sim
+
+        pool_counts = sim.pools_to_counts(pools[:, 0], self.cards.n)
+        if self.ranker is None:
+            return self.model.build(pool_counts, allowed=self.allowed)
+        controls = build_pool_decks(pools, self.judge, self.cards)
+        decks = []
+        for pool, control, table in zip(pool_counts, controls, tables, strict=True):
+            candidates = self.candidates(pool, control, table)
+            selected, _ = builder_eval.select_build(candidates, self.ranker)
+            decks.append(candidates[selected])
+        return np.stack(decks)
+
+    def candidates(self, pool, control, table):
+        return self.model.candidates(
+            pool,
+            incumbent=control,
+            allowed=self.allowed,
+            scorer=self.ranker,
+            seed=keyed_seed(self.seed, "builder", table["id"]),
+            steps=self.steps,
+        )
+
+
 def frozen_builder(args, cards, catalog, manifest, benchmark_path, chosen, judge, pilot):
     """Load only a fixed-pool winner evaluated against the same greedy control under both pilots."""
-    from bolt import builder_checkpoint, builder_eval, sim
+    from bolt import builder_checkpoint, builder_eval
 
     primary_path, sensitivity_path = args.builder_reports
     primary, sensitivity = (json.loads(path.read_text()) for path in args.builder_reports)
@@ -271,31 +313,339 @@ def frozen_builder(args, cards, catalog, manifest, benchmark_path, chosen, judge
     if identity["code"] != builder_eval.builder_code_identity():
         raise ValueError("paired builder implementation changed")
     allowed = builder_eval.playable_mask(cards, catalog)
-
-    def build(pools, tables):
-        pool_counts = sim.pools_to_counts(pools[:, 0], cards.n)
-        if ranker is None:
-            return model.build(pool_counts, allowed=allowed)
-        controls = build_pool_decks(pools, judge, cards)
-        decks = []
-        for pool, control, table in zip(pool_counts, controls, tables, strict=True):
-            candidates = model.candidates(
-                pool,
-                incumbent=control,
-                allowed=allowed,
-                scorer=ranker,
-                seed=keyed_seed(identity["seed"], "builder", table["id"]),
-                steps=identity["refinement_steps"],
-            )
-            selected, _ = builder_eval.select_build(candidates, ranker)
-            decks.append(candidates[selected])
-        return np.stack(decks)
-
+    build = PairBuilder(model, cards, judge, allowed, ranker, identity["seed"], identity["refinement_steps"])
     return build, {
         "identity": identity,
         "primary_report": file_digest(primary_path),
         "sensitivity_report": file_digest(sensitivity_path),
     }
+
+
+def factorial_effects(rows, tables):
+    """Pair every leg before subtraction; bound the interaction on the same table groups."""
+    b0d0, b1d0, b0d1, b1d1 = (rows[k] for k in ("old", "builder", "drafter", "both"))
+    comparisons = {
+        "builder": score(b1d0, b0d0, tables),
+        "drafter": score(b0d1, b0d0, tables),
+        "both": score(b1d1, b0d0, tables),
+        "builder_given_new_drafter": score(b1d1, b0d1, tables),
+        "drafter_given_new_builder": score(b1d1, b1d0, tables),
+    }
+    b = comparisons["builder"]["table_effects"]
+    new = comparisons["builder_given_new_drafter"]["table_effects"]
+    interaction = {k: (new[k][0] - b[k][1], new[k][1] - b[k][0]) for k in b}
+    comparisons["interaction"] = {
+        "gain_bounds": np.mean(list(interaction.values()), axis=0).tolist(),
+        "bootstrap_95": bootstrap(interaction, table_groups(tables)),
+        "table_effects": interaction,
+    }
+    return comparisons
+
+
+def paired_arms(tables, field, decks, play, *, identity, cache):
+    legs = [
+        leg
+        for arm in decks.values()
+        for table, deck in zip(tables, arm, strict=True)
+        for leg in paired_legs(table, deck_ids(deck), field)
+    ]
+    stats = {}
+    played = play_legs(legs, play, identity=identity, cache=cache, fail_on_error=True, stats=stats)
+    n = len(played) // len(decks)
+    return {k: played[i * n : (i + 1) * n] for i, k in enumerate(decks)}, stats
+
+
+def evaluate_pair(frozen, tables, old_actor, actor, old_builder, builder, neighbors, play, pilot, cache):
+    old_pools = draft_pools(frozen, "val", tables, old_actor, neighbors, greedy=True, compact=True)[0]
+    new_pools = old_pools
+    if old_actor is not actor:
+        new_pools = draft_pools(frozen, "val", tables, actor, neighbors, greedy=True, compact=True)[0]
+    decks = {
+        "old": old_builder(old_pools, tables),
+        "builder": builder(old_pools, tables),
+        "drafter": old_builder(new_pools, tables),
+        "both": builder(new_pools, tables),
+    }
+    rows, games = paired_arms(tables, frozen.field("val"), decks, play, identity=pilot, cache=cache)
+    return factorial_effects(rows, tables), games
+
+
+def builder_preferences(frozen, tables, pools, control, frozen_builder, play, pilot, cache):
+    """One legal challenger per fixed pool, paired with the frozen builder's actual decision."""
+    from bolt import sim
+
+    counts = sim.pools_to_counts(pools[:, 0], frozen_builder.cards.n)
+    variants, selected = [], []
+    for table, pool, old in zip(tables, counts, control, strict=True):
+        proposed = frozen_builder.candidates(pool, old, table)
+        challenger = next((deck for key, deck in proposed.items() if key != "incumbent"), old)
+        if not np.array_equal(challenger, old):
+            selected.append(len(variants))
+        variants.append(challenger)
+    tables_used = [tables[i] for i in selected]
+    if not selected:
+        return counts[:0], np.asarray(variants)[:0], np.empty(0), {"different_decks": 0}
+    paired, games = paired_arms(
+        tables_used,
+        frozen.field("train"),
+        {"alternatives": [variants[i] for i in selected], "incumbent": control[selected]},
+        play,
+        identity=pilot,
+        cache=cache,
+    )
+    results = score(paired["alternatives"], paired["incumbent"], tables_used)
+    elected = [(i, results["table_effects"][tables[i]["id"]][0]) for i in selected]
+    chosen = [(i, delta) for i, delta in elected if delta > 0]
+    idx = [i for i, _ in chosen]
+    return (
+        counts[idx],
+        np.asarray(variants)[idx],
+        np.asarray([d for _, d in chosen]),
+        {
+            "different_decks": len(selected),
+            "training_decks": len(idx),
+            "games": games,
+            "table_effects": results["table_effects"],
+        },
+    )
+
+
+def fit_builder_preferences(builder, opt, data, args):
+    import torch
+
+    pools, targets, gains, report = data
+    if len(pools):
+        builder.model.train()
+        weights = torch.as_tensor(gains / gains.sum(), dtype=torch.float32)
+        loss = sum(builder.model.loss(p[None], d[None]) * w for p, d, w in zip(pools, targets, weights, strict=True))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(builder.model.parameters(), args.builder_grad, error_if_nonfinite=True)
+        opt.step()
+        builder.model.eval()
+    return report
+
+
+class PairBudgetReached(Exception):
+    """The current pair batch cannot be completed within the shared budget."""
+
+
+def compare_schedules(args, identity, frozen, model, cards, catalog, builder, neighbors, play, pilot):
+    """One common completed development comparison of the three preselected schedule outputs."""
+    from bolt import builder_checkpoint
+
+    roles = ("fixed", "alternating", "joint")
+    reports = [json.loads(p.read_text()) for p in args.pair_compare]
+    shared = ("manifest", "benchmark", "actor", "neighbors", "reference", "baseline", "judge", "builder", "pilot")
+    settings = ("tables", "train_games", "capacity", "critic", "gae_lambda", "epochs", "minibatch",
+                "learner_layout", "skip_forced", "lr", "kl", "clip", "seed")  # fmt: skip
+    if args.out.exists():
+        raise ValueError("use a new pair comparison output")
+    if reports[1]["identity"].get("pair", {}).keys() != reports[2]["identity"].get("pair", {}).keys() or any(
+        reports[1]["identity"]["pair"][key] != reports[2]["identity"]["pair"][key]
+        for key in reports[1]["identity"]["pair"].keys() - {"schedule"}
+    ):
+        raise ValueError("pair schedule experiments must have the same optimizer and screen settings")
+    tables = frozen.panel("val")
+    arms, provenance = {}, {}
+    for name, source, report in zip(roles, args.pair_compare, reports, strict=True):
+        recorded = report["identity"]
+        if (
+            report["status"] not in {"complete", "budget_reached", "development_gate", "development_decline"}
+            or report.get("schedule", "fixed") != name
+            or report["budget_seconds"] != args.budget_seconds
+            or any(identity[k] != recorded[k] for k in shared)
+            or any(identity["args"][k] != recorded["args"][k] for k in settings)
+        ):
+            raise ValueError("schedule comparison requires matching elapsed budgets, conditions, and initial models")
+        if name == "fixed":
+            path, digest = report["best_checkpoint"], report["best_checkpoint_sha256"]
+            picks = (
+                model
+                if path is None
+                else load_draft_weights(Path(path), cards.n, expected=digest, names=cards.names)[0]
+            )
+            builds = builder
+        else:
+            pair = report["last_validated_pair"]
+            drafter, deck_model = pair["drafter"], pair["builder"]
+            picks, _ = load_draft_weights(Path(drafter["file"]), cards.n, expected=drafter["sha256"], names=cards.names)
+            trained_builder, info = builder_checkpoint.load(deck_model["file"], "builder", cards, catalog)
+            if deck_model["sha256"] != info["sha256"]:
+                raise ValueError("selected builder changed after the pair report")
+            builds = replace(builder, model=trained_builder)
+        pools, _ = draft_pools(frozen, "val", tables, picks, neighbors, greedy=True, compact=True)
+        arms[name] = builds(pools, tables)
+        provenance[name] = {"report_sha256": file_digest(source), "elapsed_seconds": report["elapsed_seconds"]}
+    cache_path = args.cache or args.out.parent / "premier-cache.sqlite3"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    with Cache(cache_path) as cache:
+        played, games = paired_arms(tables, frozen.field("val"), arms, play, identity=pilot, cache=cache)
+    effects = {
+        "alternating_over_fixed": score(played["alternating"], played["fixed"], tables),
+        "joint_over_fixed": score(played["joint"], played["fixed"], tables),
+        "joint_over_alternating": score(played["joint"], played["alternating"], tables),
+    }
+    winner = "fixed"
+    if effects["alternating_over_fixed"]["development_gain_supported"]:
+        winner = "alternating"
+    if all(effects[k]["development_gain_supported"] for k in ("joint_over_fixed", "joint_over_alternating")):
+        winner = "joint"
+    atomic_json(
+        args.out,
+        {
+            "status": "complete",
+            "identity": identity,
+            "sources": provenance,
+            "effects": effects,
+            "games": games,
+            "development_winner": winner,
+        },
+    )
+
+
+def pair_experiment(
+    args, start, meter, identity, checkpoint_dir, frozen, model, neighbors, ref, judge, cards, catalog, play,
+    pilot, builder, opt, critic,
+):  # fmt: skip
+    import torch
+
+    from bolt import builder_checkpoint
+
+    if args.out.exists() or checkpoint_dir.exists():
+        raise ValueError("use new output and checkpoint paths for a paired experiment")
+    checkpoint_dir.mkdir(parents=True)
+    deadline = start + args.budget_seconds
+    manifest = frozen.manifest["id"]
+    schedule = args.pair_schedule
+    history = []
+
+    def finish(status):
+        atomic_json(
+            args.out,
+            {
+                "status": status,
+                "identity": identity,
+                "schedule": schedule,
+                "budget_seconds": args.budget_seconds,
+                "elapsed_seconds": monotonic() - start,
+                "peak_tree_rss_mib": meter.peak_mib,
+                "rounds": history,
+                "last_validated_pair": selected,
+            },
+        )
+
+    def save_pair(name, actor, builds):
+        path = checkpoint_dir / name
+        save_checkpoint(path / "drafter.pt", actor.state_dict())
+        builder_checkpoint.save(
+            path / "builder.pt", builds.model, "builder", cards, catalog,
+            provenance={"premier": manifest, "scope": frozen.manifest["scope"], "pair": name, "schedule": schedule},
+        )  # fmt: skip
+        return {
+            k: {"file": str(path / f"{k}.pt"), "sha256": file_digest(path / f"{k}.pt")} for k in ("drafter", "builder")
+        }
+
+    def check_budget():
+        if monotonic() >= deadline:
+            raise PairBudgetReached
+
+    def bounded_play(jobs):
+        check_budget()
+        return play(jobs)
+
+    def phase(_, operation, *values, **options):
+        check_budget()
+        return operation(*values, **options)
+
+    def screen(round_no, label):
+        ids = [f"pair-{round_no}-{label}-{i}" for i in range(args.pair_dev_tables)]
+        return frozen.development_tables(args.seed, ids, args.pair_dev_deals)
+
+    selected = save_pair("initial", model, builder)
+    cache_path = args.cache or args.out.parent / "premier-cache.sqlite3"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    bopt = torch.optim.AdamW(builder.model.parameters(), lr=args.builder_lr)
+    finish("running")
+    try:
+        with Cache(cache_path) as cache:
+            for iteration in range(1, args.iters + 1):
+                check_budget()
+                began = monotonic()
+                previous = selected
+                incumbent, old_builder = deepcopy(model), replace(builder, model=deepcopy(builder.model))
+                row = {"round": iteration, "collection_pair": previous}
+
+                def learn_builder(pools, tables, control, collection=old_builder):
+                    data = builder_preferences(frozen, tables, pools, control, collection, bounded_play, pilot, cache)
+                    check_budget()
+                    return fit_builder_preferences(builder, bopt, data, args)
+
+                if schedule == "alternating":
+                    builder_tables = frozen.training_tables(
+                        args.seed, [f"pair-builder-{iteration}-{i}" for i in range(args.tables)], args.train_games
+                    )
+                    pools, _ = draft_pools(
+                        frozen, "train", builder_tables, model, neighbors, greedy=False, compact=True
+                    )
+                    row["builder_train"] = learn_builder(pools, builder_tables, old_builder(pools, builder_tables))
+                    builder_dev, games = evaluate_pair(
+                        frozen, screen(iteration, "builder"), model, model, old_builder, builder, neighbors,
+                        bounded_play, pilot, cache,
+                    )  # fmt: skip
+                    row["builder_screen"] = {"score": builder_dev["builder"], "games": games}
+                    if not builder_dev["builder"]["development_gain_supported"]:
+                        row.update(accepted=False, elapsed_seconds=monotonic() - start, reason="builder_screen")
+                        history.append(row)
+                        finish("development_gate")
+                        return
+                    row["actor_collection_builder"] = save_pair(f"round-{iteration}-builder-turn", model, builder)[
+                        "builder"
+                    ]
+                    after = None
+                    actor_builder = builder
+                else:
+
+                    def after(pools, tables, control, outcomes, entry=row, learn=learn_builder):
+                        entry["builder_train"] = learn(pools, tables, control)
+
+                    actor_builder = old_builder
+                actor_tables = frozen.training_tables(
+                    args.seed, [f"pair-actor-{iteration}-{i}" for i in range(args.tables)], args.train_games
+                )
+                row["actor_train"] = collect_update(
+                    frozen, iteration, model, neighbors, ref, judge, cards, opt, bounded_play, args, phase,
+                    builder=actor_builder, critic=critic, tables=actor_tables, after_collection=after,
+                )  # fmt: skip
+                effects, games = evaluate_pair(
+                    frozen, screen(iteration, "factorial"), incumbent, model, old_builder, builder, neighbors,
+                    bounded_play, pilot, cache,
+                )  # fmt: skip
+                check_budget()
+                candidate = save_pair(f"round-{iteration}", model, builder)
+                accepted = bool(row["actor_train"]["trained_tables"] and effects["both"]["development_gain_supported"])
+                if schedule == "alternating":
+                    accepted &= (
+                        effects["builder"]["development_gain_supported"]
+                        and effects["drafter"]["development_gain_supported"]
+                    )
+                row.update(
+                    effects=effects, games=games, accepted=accepted, candidate=candidate,
+                    elapsed_seconds=monotonic() - start, round_seconds=monotonic() - began,
+                )  # fmt: skip
+                history.append(row)
+                if not accepted:
+                    finish("development_gate")
+                    return
+                selected = candidate
+                finish("running")
+    except PairBudgetReached:
+        finish("budget_reached")
+        return
+    except EngineGameError:
+        finish("engine_error")
+        raise
+    finish("complete")
 
 
 # Games depend on the installed engine binary; engine sources edited without a rebuild, and the
@@ -369,6 +719,13 @@ def main():
     ap.add_argument("--builder", type=Path, help="independently evaluated deck builder (default: greedy)")
     ap.add_argument("--builder-strength", type=Path, help="strength checkpoint used by the selected builder, if any")
     ap.add_argument("--builder-reports", nargs=2, type=Path, metavar=("SMART", "RAW"), help="paired builder reports")
+    pair_mode = ap.add_mutually_exclusive_group()
+    pair_mode.add_argument("--pair-schedule", choices=("alternating", "joint"))
+    pair_mode.add_argument("--pair-compare", nargs=3, type=Path, metavar=("FIXED", "ALTERNATING", "JOINT"))
+    ap.add_argument("--pair-dev-tables", type=int, default=32)
+    ap.add_argument("--pair-dev-deals", type=int, default=4)
+    ap.add_argument("--builder-lr", type=float, default=3e-4)
+    ap.add_argument("--builder-grad", type=float, default=1.0)
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--budget-seconds", type=float, default=3600)
     ap.add_argument("--target", type=float, help="preselected development win-rate target in [0,1]")
@@ -412,7 +769,14 @@ def main():
     reserves = (args.update_reserve_seconds, args.eval_reserve_seconds)
     if not all(isfinite(n) for n in (args.budget_seconds, args.save_every)):
         ap.error("budgets must be finite")
-    if args.eval_every is None:
+    if args.pair_schedule or args.pair_compare:
+        if not args.builder or min(args.pair_dev_tables, args.pair_dev_deals, args.builder_grad, args.builder_lr) <= 0:
+            ap.error(
+                "pair experiments need an independently qualified builder and positive screen and optimizer settings"
+            )
+        if args.eval_every or args.eval_checks or any(n is not None for n in reserves):
+            ap.error("pair experiments evaluate after each completed round")
+    elif args.eval_every is None:
         args.eval_checks = 3 if args.eval_checks is None else args.eval_checks
         if args.eval_checks < 1 or any(n is None or not isfinite(n) or n <= 0 for n in reserves):
             ap.error("elapsed evaluation requires positive --update-reserve-seconds and --eval-reserve-seconds")
@@ -537,6 +901,22 @@ def train(args, start, meter):
             )
         },
     }
+    if args.pair_compare:
+        compare_schedules(args, identity, frozen, model, cards, catalog, builder, neighbors, play, pilot)
+        return
+    if args.pair_schedule:
+        identity["pair"] = {
+            "schedule": args.pair_schedule,
+            "tables": args.pair_dev_tables,
+            "deals": args.pair_dev_deals,
+            "builder_lr": args.builder_lr,
+            "builder_grad": args.builder_grad,
+        }
+        pair_experiment(
+            args, start, meter, identity, checkpoint_dir, frozen, model, neighbors, ref, judge, cards, catalog, play,
+            pilot, builder, opt, critic,
+        )  # fmt: skip
+        return
     if args.eval_checks is not None:
         identity["schedule"] = {
             "budget_seconds": args.budget_seconds,
@@ -618,6 +998,7 @@ def train(args, start, meter):
                 "next_evaluation_deadline_seconds": next_deadline(),
                 "checkpoint": str(last),
                 "best_checkpoint": str(best) if best_score is not None else None,
+                "best_checkpoint_sha256": file_digest(best) if best_score is not None else None,
                 **fields,
             },
         )

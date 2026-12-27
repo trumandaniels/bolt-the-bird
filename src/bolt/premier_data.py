@@ -464,6 +464,10 @@ class FrozenPremier:
         self._load("train")
         return schedule_tables(seed, "train", ids, self._pools["train"][1], self._field["train"], deals)
 
+    def development_tables(self, seed, ids, deals):
+        self._load("val")
+        return schedule_tables(seed, "val", ids, self._pools["val"][1], self._field["val"], deals)
+
 
 def read_frozen(path, catalog, *, benchmark=False):
     path = Path(path)

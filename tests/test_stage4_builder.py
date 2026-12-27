@@ -19,6 +19,8 @@ from bolt.deck_builder import DeckBuilder, legal_deck
 from bolt.deck_strength import DeckStrength, OutcomeData, prediction_metrics, write_outcomes
 from bolt.judge import DeckJudge
 from bolt.play_arena import Catalog, fingerprint
+
+# isort: split
 from bolt.premier_data import file_digest, freeze, read_frozen
 
 # isort: split
@@ -477,6 +479,8 @@ def test_frozen_builder_requires_matching_robust_reports_and_replays_pools(tmp_p
         "builder": builder_id,
         "strength": None,
         "game": smart,
+        "seed": 42,
+        "refinement_steps": 1,
         "code": builder_eval.builder_code_identity(),
     }
     score = {"development_gain_supported": True, "gain_bounds": [0.05, 0.05], "engine_errors": 0}
