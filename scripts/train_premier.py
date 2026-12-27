@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from collections import Counter, defaultdict
+from collections import Counter
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,9 +14,12 @@ import numpy as np
 # that use it. Engine-only workers then stay small enough that four fit the memory guard.
 from eval_premier import add_pilot, add_weights, draft_identity, game_workers, pilot_runner, released_paths, runtime
 
+# isort: split
 from bolt.cards import CardInfo
 from bolt.data import ROOT
-from bolt.play_arena import Catalog
+from bolt.play_arena import Catalog, bootstrap
+
+# isort: split
 from bolt.premier import (
     RELEASED,
     Cache,
@@ -31,79 +34,16 @@ from bolt.premier import (
     paired_legs,
     play_legs,
     score,
+    table_groups,
 )
+
+# isort: split
 from bolt.premier_data import file_digest, read_frozen
+
+# isort: split
 from bolt.sim import PACK, ROUNDS, keyed_seed
 
 POSITIONS = PACK * ROUNDS
-INPUTS = ("pool", "pack", "pack_number", "pick_number")
-
-
-def learn(model, ref, opt, log, reward, args, seed):
-    """One clipped PPO update over the collected rows; returns the diagnostics averaged per step."""
-    import torch
-
-    from bolt.rl import masked_kl, packed_draft_scorer, ppo_loss
-    from bolt.sim import forced_picks
-
-    def padded(model, idx):
-        return model(*(log[key][idx] for key in INPUTS))
-
-    scorer = packed_draft_scorer(log) if getattr(args, "learner_layout", "padded") == "packed" else padded
-    forced = forced_picks(log["pack"])[0] if getattr(args, "skip_forced", False) else None
-
-    def score_rows(policy, idx):
-        if forced is None:
-            return scorer(policy, idx)
-        free = (~forced[idx]).nonzero(as_tuple=True)[0]
-        if len(free) == len(idx):
-            return scorer(policy, idx)
-        # Singleton log probability, KL and entropy are exactly zero. Include these constant rows
-        # in PPO's reduction so the loss denominator and optimizer step sequence stay unchanged.
-        logits = torch.full((len(idx), policy.n_cards), -torch.inf)
-        logits.scatter_(1, actions[idx, None], 0.0)
-        return logits.index_copy(0, free, scorer(policy, idx[free])) if len(free) else logits
-
-    n = len(log["action"])
-    actions = log["action"].long()
-    advantage = torch.from_numpy((reward - reward.mean()) / (reward.std() + 1e-6)).float()
-    advantage = advantage.repeat_interleave(n // len(reward))
-    batches = [idx for idx in torch.arange(n).split(args.minibatch)]
-    with torch.no_grad():
-        # The sampling policy and the frozen reference do not change within an update: score both once.
-        sampled = log.get("logits")
-        if sampled is None:  # not recorded while sampling: the unchanged actor is the sampling policy
-            sampled = torch.cat([score_rows(model, idx) for idx in batches])
-        anchor = torch.cat([score_rows(ref, idx) for idx in batches])
-        old = sampled.log_softmax(1).gather(1, actions[:, None]).squeeze(1)
-    gen = torch.Generator().manual_seed(seed)
-    totals, steps = defaultdict(float), 0
-    # Keep dropout off for both collection and PPO ratios.
-    for _ in range(args.epochs):
-        for idx in torch.randperm(n, generator=gen).split(args.minibatch):
-            logits = score_rows(model, idx)
-            loss, row = ppo_loss(logits, anchor[idx], actions[idx], old[idx], advantage[idx], args.clip, args.kl)
-            opt.zero_grad(set_to_none=True)
-            if loss.requires_grad:
-                loss.backward()
-            else:
-                # Adam still updates its moments on an all-forced minibatch.
-                for parameter in model.parameters():
-                    if parameter.requires_grad:
-                        parameter.grad = torch.zeros_like(parameter)
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            opt.step()
-            with torch.no_grad():
-                lp = logits.log_softmax(1)
-                legal = torch.isfinite(lp)
-                lp = lp.masked_fill(~legal, 0.0)
-                totals["reference_kl"] += row["kl"]
-                totals["policy_kl"] += masked_kl(logits, sampled[idx]).mean().item()
-                totals["entropy"] += -(lp.exp() * legal * lp).sum(1).mean().item()
-                totals["clipped"] += row["clipped"]
-                totals["grad_norm"] += norm.item()
-            steps += 1
-    return {key: value / steps for key, value in totals.items()}
 
 
 def training_rewards(rows, tables):
@@ -122,8 +62,27 @@ def training_rewards(rows, tables):
     return indices, np.asarray([np.mean(wins[tables[i]["id"]]) for i in indices]), dict(outcomes)
 
 
-def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, play, args, phase, *, compact=True):
+def collect_update(
+    frozen,
+    iteration,
+    model,
+    neighbors,
+    ref,
+    judge,
+    cards,
+    opt,
+    play,
+    args,
+    phase,
+    *,
+    compact=True,
+    builder=None,
+    critic=None,
+):
     import torch
+
+    # isort: split
+    from bolt import rl
 
     tables = frozen.training_tables(
         args.seed, [f"update-{iteration}-{i}" for i in range(args.tables)], args.train_games
@@ -137,10 +96,20 @@ def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, 
         model,
         neighbors,
         greedy=False,
+        trace_all=critic is not None and critic.privileged,
         compact=compact,
         skip_forced=getattr(args, "skip_forced", False),
     )
-    counts = phase("build", build_pool_decks, pools, judge, cards)
+    if critic is not None:
+        with torch.no_grad():
+            log["critic"] = rl.critic_inputs(critic, log, pools, frozen, "train", tables, cards.n)
+            log["value"] = critic(log["critic"])
+        log.pop("offers", None)
+    counts = (
+        phase("build", build_pool_decks, pools, judge, cards)
+        if builder is None
+        else phase("build", builder, pools, tables)
+    )
     field = frozen.field("train")
     jobs = [
         leg
@@ -150,16 +119,29 @@ def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, 
     game_stats = {}
     rows = phase("games", play_legs, jobs, play, stats=game_stats, fail_on_error=True)
     kept, rewards, outcomes = training_rewards(rows, tables)
+    learner = None
     if len(kept) >= 2:
         if len(kept) != len(tables):
             index = (torch.as_tensor(kept)[:, None] * POSITIONS + torch.arange(POSITIONS)).flatten()
             log = {key: item[index] for key, item in log.items()}
+        if critic is not None:
+            log["table"] = torch.arange(len(kept)).repeat_interleave(POSITIONS)
+            log["step"] = log["pack_number"].long() * PACK + log["pick_number"]
         learner = phase(
-            "learner", learn, model, ref, opt, log, rewards, args, keyed_seed(args.seed, "learner", iteration)
+            "learner",
+            rl.learn_draft,
+            model,
+            ref,
+            opt,
+            log,
+            rewards,
+            args,
+            keyed_seed(args.seed, "learner", iteration),
+            critic=critic,
         )
     return {
         "iter": iteration,
-        "learner": learner if len(kept) >= 2 else None,
+        "learner": learner,
         "outcomes": outcomes,
         "attempts": game_stats["played_attempts"],
         "trained_tables": len(kept) if len(kept) >= 2 else 0,
@@ -170,22 +152,148 @@ def collect_update(frozen, iteration, model, neighbors, ref, judge, cards, opt, 
 
 
 def evaluate_models(
-    frozen, model, baseline, neighbors, judge, cards, play, *, control=None, tables=None, cache=None, identity=None
+    frozen,
+    model,
+    baseline,
+    neighbors,
+    judge,
+    cards,
+    play,
+    *,
+    control=None,
+    tables=None,
+    cache=None,
+    identity=None,
+    builder=None,
+    critic=None,
+    position_mean=None,
 ):
     """Paired development score against the incumbent, whose decks are identical at every evaluation."""
     field = frozen.field("val")
     tables = frozen.panel("val") if tables is None else tables
-    arms = []
-    for policy, fixed in ((model, None), (baseline, control)):
+    arms, values = [], None
+    for arm, (policy, fixed) in enumerate(((model, None), (baseline, control))):
         if fixed is None:
-            pools, _ = draft_pools(frozen, "val", tables, policy, neighbors, greedy=True, compact=True)
-            fixed = build_pool_decks(pools, judge, cards)
+            trace = critic is not None and arm == 0
+            pools, log = draft_pools(
+                frozen,
+                "val",
+                tables,
+                policy,
+                neighbors,
+                greedy=True,
+                compact=True,
+                trace_all=trace and critic.privileged,
+            )
+            if trace:
+                import torch
+
+                # isort: split
+                from bolt import rl
+
+                with torch.no_grad():
+                    features = rl.critic_inputs(critic, log, pools, frozen, "val", tables, cards.n)
+                    values = critic(features).reshape(len(tables), POSITIONS).numpy()
+            fixed = build_pool_decks(pools, judge, cards) if builder is None else builder(pools, tables)
         arms.append(
             [leg for table, row in zip(tables, fixed, strict=True) for leg in paired_legs(table, deck_ids(row), field)]
         )
     stats = {}
     rows = play_legs(arms[0] + arms[1], play, identity=identity, cache=cache, stats=stats, fail_on_error=True)
-    return score(rows[: len(arms[0])], rows[len(arms[0]) :], tables) | {"games": stats}
+    candidate = rows[: len(arms[0])]
+    report = score(candidate, rows[len(arms[0]) :], tables) | {"games": stats}
+    if values is not None:
+        kept, reward, _ = training_rewards(candidate, tables)
+        report["critic"] = {
+            "tables": len(kept),
+            "value_mse_by_pick": ((values[kept] - reward[:, None]) ** 2).mean(0).tolist() if kept else None,
+            "position_mean_mse": float(((position_mean - reward) ** 2).mean())
+            if kept and position_mean is not None
+            else None,
+        }
+    return report
+
+
+def clear_decline(current, best, groups):
+    """Compare checkpoints to one another on paired tables, not two marginal confidence intervals."""
+    effects = {table: (lo - best[table][1], hi - best[table][0]) for table, (lo, hi) in current.items()}
+    interval = bootstrap(effects, groups)
+    return interval is not None and interval[1] < 0
+
+
+def frozen_builder(args, cards, catalog, manifest, benchmark_path, chosen, judge, pilot):
+    """Load only a fixed-pool winner evaluated against the same greedy control under both pilots."""
+    from bolt import builder_checkpoint, builder_eval, sim
+
+    primary_path, sensitivity_path = args.builder_reports
+    primary, sensitivity = (json.loads(path.read_text()) for path in args.builder_reports)
+    if any(report["status"] != "complete" for report in (primary, sensitivity)):
+        raise ValueError("paired builder evaluations must both be complete")
+    identity, second = (report["identity"] for report in (primary, sensitivity))
+    first_role, second_role = (report["drafters"][chosen] for report in (primary, sensitivity))
+    invariant = identity.keys() - {"game", "execution"}
+    if (
+        identity["premier"] != manifest
+        or identity["scope"] != "benchmark"
+        or identity["split"] != "val"
+        or identity["baseline_sha256"] != file_digest(benchmark_path)
+        or any(second.get(k) != identity[k] for k in invariant)
+        or first_role["cached_pools_sha256"] != second_role["cached_pools_sha256"]
+        or second["game"]["name"] != "raw"
+        or identity["game"]["engine"]["binary_sha256"] != second["game"]["engine"]["binary_sha256"]
+        or any(identity["game"][cap] != second["game"][cap] for cap in ("max_turns", "max_moves"))
+        or identity["game"] != pilot
+    ):
+        raise ValueError("expected matching completed smart and raw paired builder evaluations")
+    primary_score, secondary_score = (role["scores"]["challenger"] for role in (first_role, second_role))
+    if (
+        not primary_score["development_gain_supported"]
+        or primary_score["engine_errors"]
+        or secondary_score["engine_errors"]
+        or secondary_score["gain_bounds"][0] <= 0
+    ):
+        raise ValueError("no supported builder gain for the incumbent under both pilots; retain the greedy builder")
+
+    model, info = builder_checkpoint.load(args.builder, "builder", cards, catalog)
+    if info != identity["builder"]:
+        raise ValueError("builder checkpoint differs from the paired evaluations")
+    ranker = None
+    strength = identity["strength"]
+    if args.builder_strength is not None:
+        model_strength, info = builder_checkpoint.load(args.builder_strength, "strength", cards, catalog)
+        if strength is None or any(info[key] != strength[key] for key in info):
+            raise ValueError("strength checkpoint differs from the paired evaluations")
+        ranker = model_strength.ranker(strength["ranking_pilot"])
+    elif strength is not None:
+        raise ValueError("paired builder evaluations require their strength checkpoint")
+    if identity["code"] != builder_eval.builder_code_identity():
+        raise ValueError("paired builder implementation changed")
+    allowed = builder_eval.playable_mask(cards, catalog)
+
+    def build(pools, tables):
+        pool_counts = sim.pools_to_counts(pools[:, 0], cards.n)
+        if ranker is None:
+            return model.build(pool_counts, allowed=allowed)
+        controls = build_pool_decks(pools, judge, cards)
+        decks = []
+        for pool, control, table in zip(pool_counts, controls, tables, strict=True):
+            candidates = model.candidates(
+                pool,
+                incumbent=control,
+                allowed=allowed,
+                scorer=ranker,
+                seed=keyed_seed(identity["seed"], "builder", table["id"]),
+                steps=identity["refinement_steps"],
+            )
+            selected, _ = builder_eval.select_build(candidates, ranker)
+            decks.append(candidates[selected])
+        return np.stack(decks)
+
+    return build, {
+        "identity": identity,
+        "primary_report": file_digest(primary_path),
+        "sensitivity_report": file_digest(sensitivity_path),
+    }
 
 
 # Games depend on the installed engine binary; engine sources edited without a rebuild, and the
@@ -256,6 +364,9 @@ def main():
     ap.add_argument("--neighbors", type=Path, help="fixed neighbor weights (default: released human model)")
     ap.add_argument("--kl-reference", type=Path, help="frozen KL reference (default: initial actor)")
     ap.add_argument("--baseline", type=Path, help="frozen evaluation baseline (default: the development incumbent)")
+    ap.add_argument("--builder", type=Path, help="independently evaluated deck builder (default: greedy)")
+    ap.add_argument("--builder-strength", type=Path, help="strength checkpoint used by the selected builder, if any")
+    ap.add_argument("--builder-reports", nargs=2, type=Path, metavar=("SMART", "RAW"), help="paired builder reports")
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--budget-seconds", type=float, default=3600)
     ap.add_argument("--target", type=float, help="preselected development win-rate target in [0,1]")
@@ -271,7 +382,14 @@ def main():
     add_weights(ap)
     add_pilot(ap)
     add_update_args(ap)
+    ap.add_argument("--capacity", choices=("full", "residual", "last-block"), default="full")
+    ap.add_argument("--critic", choices=("none", "visible", "privileged"), default="none")
+    ap.add_argument("--gae-lambda", type=float, default=1.0)
     args = ap.parse_args()
+    if not 0 <= args.gae_lambda <= 1 or (args.critic == "none" and args.gae_lambda != 1):
+        ap.error("--gae-lambda must be in [0,1] and requires a critic when below 1")
+    if bool(args.builder) != bool(args.builder_reports) or (args.builder_strength and not args.builder):
+        ap.error("--builder and --builder-reports must be supplied together")
     if (
         args.tables < 2
         or min(
@@ -319,8 +437,8 @@ def train(args, start, meter):
 
     runtime(args.threads)
     torch.manual_seed(args.seed)
-    cards = CardInfo()
-    frozen = read_frozen(args.manifest, Catalog.engine(), benchmark=True)
+    cards, catalog = CardInfo(), Catalog.engine()
+    frozen = read_frozen(args.manifest, catalog, benchmark=True)
     benchmark = json.loads(args.benchmark_report.read_text())
     if frozen.manifest["cards"] != cards.names:
         raise ValueError("frozen card order differs from builder catalog")
@@ -353,7 +471,23 @@ def train(args, start, meter):
     play, pilot, execution = pilot_runner(
         args.pilot, args.raw_pilot, workers=args.workers, max_moves=args.max_moves, max_turns=args.max_turns
     )
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    builder, builder_id = (
+        frozen_builder(args, cards, catalog, frozen.manifest["id"], args.benchmark_report, chosen, judge, pilot)
+        if args.builder
+        else (None, None)
+    )
+    if args.capacity != "full":
+        model.configure_updates(args.capacity)
+    else:
+        model.requires_grad_(True)
+    critic = None
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    if args.critic != "none":
+        from bolt import rl
+
+        critic = rl.DraftCritic(cards.n, privileged=args.critic == "privileged")
+        parameters.extend(critic.parameters())
+    opt = torch.optim.Adam(parameters, lr=args.lr)
     checkpoint_dir = args.checkpoint_dir or checkpoint_dir_for(args.out)
     last, best = checkpoint_dir / "last.pt", checkpoint_dir / "best.pt"
     identity = {
@@ -365,9 +499,13 @@ def train(args, start, meter):
         "reference": ref_id,
         "baseline": baseline_id,
         "judge": judge_id,
+        "builder": builder_id,
         "pilot": pilot,
         "execution": execution,
-        "learner": file_digest(__file__),
+        "learner": {
+            "trainer": file_digest(__file__),
+            "ppo": file_digest(ROOT / "src/bolt/rl.py"),
+        },
         "args": {
             key: getattr(args, key)
             for key in (
@@ -377,6 +515,9 @@ def train(args, start, meter):
                 "minibatch",
                 "learner_layout",
                 "skip_forced",
+                "capacity",
+                "critic",
+                "gae_lambda",
                 "lr",
                 "kl",
                 "clip",
@@ -400,6 +541,8 @@ def train(args, start, meter):
         if changed:
             raise ValueError(f"incompatible Premier training resume: {changed} changed")
         model.load_state_dict(state["model"])
+        if critic is not None:
+            critic.load_state_dict(state["critic"])
         opt.load_state_dict(state["optimizer"])
         torch.set_rng_state(state["torch_rng"])
         history, elapsed, best_score, reached, slot = (
@@ -421,11 +564,12 @@ def train(args, start, meter):
         return elapsed + monotonic() - start
 
     # The incumbent's development decks never change: draft them once and cache their legs.
-    control = build_pool_decks(
-        draft_pools(frozen, "val", frozen.panel("val"), baseline, neighbors, greedy=True, compact=True)[0],
-        judge,
-        cards,
-    )
+    val_tables = frozen.panel("val")
+    val_groups = table_groups(val_tables)
+    control_pools = draft_pools(frozen, "val", val_tables, baseline, neighbors, greedy=True, compact=True)[0]
+    control = build_pool_decks(control_pools, judge, cards) if builder is None else builder(control_pools, val_tables)
+    del control_pools
+    declines = next((row["declines"] for row in reversed(history) if "declines" in row), 0)
     next_save = args.save_every * (int(elapsed // args.save_every) + 1)
 
     def next_deadline():
@@ -439,6 +583,7 @@ def train(args, start, meter):
             {
                 "identity": identity,
                 "model": model.state_dict(),
+                "critic": critic.state_dict() if critic is not None else None,
                 "optimizer": opt.state_dict(),
                 "torch_rng": torch.get_rng_state(),
                 "history": history,
@@ -471,7 +616,7 @@ def train(args, start, meter):
     if not last.exists():
         persist()
     snapshot("running")
-    while True:
+    while declines < 2:
         i = len(history)
         pending = bool(history and history[-1]["development"] is None)
         can_update = i < args.iters
@@ -499,7 +644,21 @@ def train(args, start, meter):
         began = now()
         try:
             if action == "update":
-                entry = collect_update(frozen, i + 1, model, neighbors, ref, judge, cards, opt, play, args, phase)
+                entry = collect_update(
+                    frozen,
+                    i + 1,
+                    model,
+                    neighbors,
+                    ref,
+                    judge,
+                    cards,
+                    opt,
+                    play,
+                    args,
+                    phase,
+                    builder=builder,
+                    critic=critic,
+                )
                 entry.update(development=None, elapsed_seconds=now(), update_seconds=now() - began, selected=False)
                 history.append(entry)
                 persist()
@@ -507,6 +666,14 @@ def train(args, start, meter):
                     save_checkpoint(checkpoint_dir / f"elapsed-{int(next_save):06d}.pt", model.state_dict())
                     next_save += args.save_every
             else:
+                position_mean = None
+                if critic is not None:
+                    count = sum(row["trained_tables"] for row in history)
+                    if count:
+                        position_mean = (
+                            sum(row["win_rate"] * row["trained_tables"] for row in history if row["trained_tables"])
+                            / count
+                        )
                 with Cache(cache_path) as cache:
                     dev = evaluate_models(
                         frozen,
@@ -519,6 +686,9 @@ def train(args, start, meter):
                         control=control,
                         cache=cache,
                         identity=pilot,
+                        builder=builder,
+                        critic=critic,
+                        position_mean=position_mean,
                     )
                 entry = history[-1]
                 finished = now()
@@ -538,6 +708,15 @@ def train(args, start, meter):
                     entry["selected"] = best_score is None or lower > best_score
                     if entry["selected"]:
                         best_score = lower
+                        declines = 0
+                    else:
+                        incumbent = next(row["development"] for row in reversed(history) if row["selected"])
+                        declines = (
+                            declines + 1
+                            if clear_decline(dev["table_effects"], incumbent["table_effects"], val_groups)
+                            else 0
+                        )
+                    entry["declines"] = declines
                     if reached is None and args.target is not None and lower >= args.target:
                         reached = finished
                 persist()
@@ -549,7 +728,8 @@ def train(args, start, meter):
         dev = entry["development"]
         shown = "not evaluated" if dev is None else f"dev bounds {dev['win_bounds']}"
         print(f"update {entry['iter']}: {entry['trained_tables']}/{args.tables} complete tables, {shown}", flush=True)
-    snapshot("budget_reached" if len(history) < args.iters else "complete")
+    status = "development_decline" if declines >= 2 else "budget_reached" if len(history) < args.iters else "complete"
+    snapshot(status)
 
 
 if __name__ == "__main__":

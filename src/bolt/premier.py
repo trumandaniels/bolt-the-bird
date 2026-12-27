@@ -389,6 +389,8 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
         f.seek(0)
         state = torch.load(f, map_location="cpu", weights_only=True)
     model = cls(n).eval()
+    if not judge and "residual.weight" in state:
+        model.configure_updates("residual")
     model.load_state_dict(state)
     config = {"n_cards": n, "architecture": cls.__name__}
     if not judge:
@@ -398,5 +400,6 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
             layers=len(model.encoder.layers),
             heads=layer.self_attn.num_heads,
             dropout=layer.dropout.p,
+            residual=model.residual is not None,
         )
     return model, {"file": path.name, "sha256": digest, "config": config}
