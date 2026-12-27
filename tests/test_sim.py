@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from conftest import RandomDrafter
 
@@ -14,6 +15,7 @@ from bolt.sim import (
     PASSING,
     ROUNDS,
     SEATS,
+    DraftFormat,
     compact_pack,
     late_replay_boundary,
     pools_to_counts,
@@ -167,6 +169,34 @@ def test_skip_forced_duplicate_picks_preserves_frozen_sampled_replay():
     lp = replay["logits"].unflatten(0, (2, 42)).flip(0).flatten(0, 1).log_softmax(-1)
     torch.testing.assert_close(lp, log["logits"].log_softmax(-1), rtol=0, atol=0)
     assert skipped[1].eq(2).all()  # all 42 picks for every seat, one copy at a time
+
+
+@pytest.mark.parametrize("width", (13, 14, 15))
+def test_research_format_controls_offer_width_wheel_mask_and_pool_length(width):
+    from bolt import rl
+
+    layout = DraftFormat(width)
+    pack = np.r_[np.repeat(1, width - 1), 2, 0]
+    openings = np.broadcast_to(pack, (1, layout.rounds, layout.seats, width + 1)).copy()
+    model = DraftTransformer(2, d=8, layers=1, heads=2, position_stride=15).eval()
+    pools, log = run_tables(
+        None, 1, model, model, "cpu", None, opening=openings, table_seeds=[23],
+        compact=True, seat0_greedy=True, layout=layout,
+    )  # fmt: skip
+    assert pools.shape == (1, 8, width * 3) and (pools > 0).all()
+    assert pools_to_counts(pools, 2).sum(1).tolist() == [[24 * (width - 1), 24]]
+    offers = log["pack"].reshape(1, layout.positions, -1)
+    actions = log["action"].reshape(1, -1)
+    expected = torch.tensor(list(range(width, 0, -1)) * 3)
+    assert torch.equal((offers[0] > 0).sum(-1), expected)
+    with torch.no_grad():
+        scores, _, _ = draft_sequence(model, offers, actions, layout=layout)
+    assert torch.equal(scores.argmax(-1), actions)
+    returned, passed = rl.history_targets("wheel", offers, actions, 2, layout=layout)
+    assert passed[0, 0].sum() == width - 1 and returned[0, 0].sum() == width - 8
+    assert not passed[0, width - 8 : width].any()
+    assert late_replay_boundary(layout) == width * 3 - 8
+    assert DraftTransformer(2, d=8, layers=1, heads=2).pos.weight.shape[0] == 42
 
 
 def test_final_round_pick_seven_cannot_wheel_but_pick_six_can():

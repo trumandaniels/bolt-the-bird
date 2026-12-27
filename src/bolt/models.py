@@ -145,18 +145,49 @@ class PoolMLP(nn.Module):
         return to_vocab(logits, pack, self.n_cards)
 
 
+class TransferCards(nn.Module):
+    """Printed features project directly for unseen cards; ID corrections start at zero."""
+
+    def __init__(self, features, known, d, mode):
+        super().__init__()
+        self.embedding_dim = d
+        self.mode = mode
+        self.register_buffer("printed", F.pad(torch.as_tensor(features), (0, 0, 1, 0)))
+        self.register_buffer("known", F.pad(torch.as_tensor(known, dtype=torch.bool), (1, 0)))
+        self.projection = nn.Linear(self.printed.shape[-1], d, bias=False) if mode != "ids" else None
+        self.identities = nn.Embedding(len(self.printed), d, padding_idx=0)
+        nn.init.zeros_(self.identities.weight)
+        self.use_correction = mode == "ids"
+
+    def forward(self, ids):
+        encoded = self.projection(self.printed[ids]) if self.projection is not None else None
+        if self.use_correction:
+            i = ids if self.training else ids.masked_fill(~self.known[ids], 0)
+            correction = self.identities(i)
+            return correction if encoded is None else encoded + correction
+        return encoded
+
+    def adapt(self, target_ids):
+        self.use_correction = True
+        self.known[target_ids] = True
+
+
 class DraftTransformer(nn.Module):
     """Main model: one token per card in the pool and the pack, plus a draft-position token.
     Self-attention lets every pack card look at every pool card ("does this fit what I have?")
     and at the rest of the pack ("what will I lose by passing this?"). No sequence positions:
     a pool is a set."""
 
-    def __init__(self, n_cards: int, d: int = 192, layers: int = 4, heads: int = 6, dropout: float = 0.1):
+    def __init__(
+        self, n_cards: int, d: int = 192, layers: int = 4, heads: int = 6, dropout: float = 0.1,
+        *, position_stride=PACK, rounds=ROUNDS,
+    ):  # fmt: skip
         super().__init__()
         self.n_cards = n_cards
         self.card = nn.Embedding(n_cards + 1, d, padding_idx=0)
         self.kind = nn.Embedding(3, d)  # 0 position token, 1 pool card, 2 pack card
-        self.pos = nn.Embedding(N_POS, d)
+        self.position_stride = position_stride
+        self.pos = nn.Embedding(position_stride * rounds, d)
         layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout, batch_first=True, norm_first=True)
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d)
@@ -234,7 +265,7 @@ class DraftTransformer(nn.Module):
 
     def padded_features(self, pool, pack, pack_number, pick_number):
         b = pool.shape[0]
-        pos = self.pos(pack_number.long() * 14 + pick_number.long())[:, None] + self.kind.weight[0]
+        pos = self.pos(pack_number.long() * self.position_stride + pick_number.long())[:, None] + self.kind.weight[0]
         pool_t = self.card(pool.long()) + self.kind.weight[1]
         pack_t = self.card(pack.long()) + self.kind.weight[2]
         x = torch.cat([pos, pool_t, pack_t], 1)
@@ -247,14 +278,17 @@ class DraftTransformer(nn.Module):
         return self.score_features(*self.packed_features(cards, pack_number, pick_number), memory)
 
     def packed_features(self, cards, pack_number, pick_number):
-        positions = pack_number.long() * 14 + pick_number.long()
-        in_pack = torch.arange(cards.shape[1], device=cards.device) >= positions[:, None]
+        r, k = pack_number.long(), pick_number.long()
+        positions = r * self.position_stride + k
+        pool_width = positions if self.position_stride == PACK else r * (cards.shape[1] // (r + 1)) + k
+        in_pack = torch.arange(cards.shape[1], device=cards.device) >= pool_width[:, None]
         tokens = self.card(cards.long()) + self.kind(in_pack.long() + 1)
         position = self.pos(positions)[:, None] + self.kind.weight[0]
         h = self.encoder(torch.cat([position, tokens], 1))
-        # Only the last 14 tokens can be offered cards. Earlier pool tokens still contribute to attention.
-        pack = cards[:, -14:].masked_fill(~in_pack[:, -14:], 0)
-        return self.norm(h[:, -14:]), pack
+        # Earlier pool tokens still contribute to attention.
+        last = self.position_stride
+        pack = cards[:, -last:].masked_fill(~in_pack[:, -last:], 0)
+        return self.norm(h[:, -last:]), pack
 
 
 MODELS = {"mlp": PoolMLP, "transformer": DraftTransformer}

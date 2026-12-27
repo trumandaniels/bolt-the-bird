@@ -343,7 +343,7 @@ def draft_pools(
     frozen, split, tables, model, neighbors, *, greedy, trace_all=False, compact=False, skip_forced=False,
     forced_prefix=None,
 ):  # fmt: skip
-    from .sim import run_tables
+    from .sim import FOUNDATIONS, run_tables
 
     return run_tables(
         None,
@@ -359,6 +359,7 @@ def draft_pools(
         compact=compact,
         skip_forced=skip_forced,
         forced_prefix=forced_prefix,
+        layout=getattr(frozen, "layout", FOUNDATIONS),
     )
 
 

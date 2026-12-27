@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -25,6 +26,31 @@ SEATS, ROUNDS, PACK = 8, 3, 14
 PASSING = (1, -1, 1)
 SEED_VERSION = "premier-v1"
 DRAFT_INPUTS = ("pool", "pack", "pack_number", "pick_number")
+
+
+@dataclass(frozen=True)
+class DraftFormat:
+    picks: int = PACK
+    passing: tuple[int, ...] = PASSING
+    seats: int = SEATS
+
+    def __post_init__(self):
+        if not 2 <= self.picks <= 15 or self.seats < 2 or not self.passing or any(abs(s) != 1 for s in self.passing):
+            raise ValueError("invalid synchronous draft format")
+
+    @property
+    def rounds(self):
+        return len(self.passing)
+
+    @property
+    def positions(self):
+        return self.picks * self.rounds
+
+    def metadata(self):
+        return {"picks": self.picks, "passing": list(self.passing), "seats": self.seats}
+
+
+FOUNDATIONS = DraftFormat()
 
 
 def keyed_seed(base: int, *parts) -> int:
@@ -113,6 +139,7 @@ def run_tables(
     compact=False,
     skip_forced=False,
     forced_prefix=None,
+    layout=FOUNDATIONS,
 ):
     """Draft n_tables tables. seat0/others: models with the draft-model signature.
 
@@ -146,76 +173,78 @@ def run_tables(
             compact,
             skip_forced,
             forced_prefix,
+            layout,
         )
 
 
 def _run_tables(
     packs, T, seat0, others, device, gen, seat0_greedy, temp, opening, table_seeds, trace_all, compact, skip_forced,
-    forced_prefix,
+    forced_prefix, layout,
 ):  # fmt: skip
     import torch
 
-    pools = torch.zeros(T, SEATS, ROUNDS * PACK, dtype=torch.int16, device=device)
+    seats, rounds, pack_size = layout.seats, layout.rounds, layout.picks
+    pools = torch.zeros(T, seats, layout.positions, dtype=torch.int16, device=device)
     actor, neighbors = DraftSeat(seat0), DraftSeat(others)
     log = {k: [] for k in (*DRAFT_INPUTS, "action", "logits", "old_logp")}
     offers = []
     if forced_prefix is not None:
         forced_prefix = torch.as_tensor(forced_prefix, device=device, dtype=torch.long)
-        if forced_prefix.shape != (T, ROUNDS * PACK) or (forced_prefix < -1).any():
+        if forced_prefix.shape != (T, layout.positions) or (forced_prefix < -1).any():
             raise ValueError("forced picks must match complete table rows")
     frozen = opening is not None
     if frozen:
         opening = torch.as_tensor(opening, device=device)
         if (
-            opening.shape != (T, ROUNDS, SEATS, PACK + 1)
+            opening.shape != (T, rounds, seats, pack_size + 1)
             or table_seeds is None
             or len(table_seeds) != T
-            or not ((opening > 0).sum(-1) == PACK).all()
+            or not ((opening > 0).sum(-1) == pack_size).all()
         ):
-            raise ValueError("frozen draft needs 24 full opening packs and one stream seed per table")
+            raise ValueError("frozen draft needs full opening packs and one stream seed per table")
         # Use 53 bits so division never rounds a variate up to 1.
         variates = torch.tensor(
             [
                 (keyed_seed(seed, "seat0" if s == 0 else "neighbor", r, p, s) >> 11) / 2**53
                 for seed in table_seeds
-                for r in range(ROUNDS)
-                for p in range(PACK)
-                for s in range(SEATS)
+                for r in range(rounds)
+                for p in range(pack_size)
+                for s in range(seats)
             ],
             dtype=torch.float64,
             device=device,
-        ).reshape(T, ROUNDS, PACK, SEATS)
+        ).reshape(T, rounds, pack_size, seats)
     else:
         all_packs = torch.as_tensor(packs, device=device)
-    for rnd, direction in enumerate(PASSING):
+    for rnd, direction in enumerate(layout.passing):
         if frozen:
             cur = opening[:, rnd].clone()
         else:
-            idx = torch.randint(len(packs), (T * SEATS,), generator=gen, device="cpu").to(device)
-            cur = all_packs[idx].reshape(T, SEATS, -1).clone()
-        for k in range(PACK):
-            pos = rnd * PACK + k
-            pn = torch.full((T * SEATS,), rnd, dtype=torch.int8, device=device)
-            pk = torch.full((T * SEATS,), k, dtype=torch.int8, device=device)
+            idx = torch.randint(len(packs), (T * seats,), generator=gen, device="cpu").to(device)
+            cur = all_packs[idx].reshape(T, seats, -1).clone()
+        for k in range(pack_size):
+            pos = rnd * pack_size + k
+            pn = torch.full((T * seats,), rnd, dtype=torch.int8, device=device)
+            pk = torch.full((T * seats,), k, dtype=torch.int8, device=device)
             if frozen:
                 pool = pools[:, :, :pos] if compact else pools
-                pack = compact_pack(cur, PACK - k) if compact else cur
+                pack = compact_pack(cur, pack_size - k) if compact else cur
                 l0 = actor.scores(pool[:, 0], pack[:, 0], pn[:T], pk[:T], skip_forced)
                 l_other = neighbors.scores(
-                    pool[:, 1:].reshape(T * (SEATS - 1), pool.shape[-1]),
-                    pack[:, 1:].reshape(T * (SEATS - 1), pack.shape[-1]),
-                    pn[: T * (SEATS - 1)],
-                    pk[: T * (SEATS - 1)],
+                    pool[:, 1:].reshape(T * (seats - 1), pool.shape[-1]),
+                    pack[:, 1:].reshape(T * (seats - 1), pack.shape[-1]),
+                    pn[: T * (seats - 1)],
+                    pk[: T * (seats - 1)],
                     skip_forced,
-                ).reshape(T, SEATS - 1, -1)
+                ).reshape(T, seats - 1, -1)
                 u = variates[:, rnd, k]
                 choice0 = l0.argmax(1) if seat0_greedy else _choices(l0, u[:, 0].contiguous(), temp)
                 choice = _choices(l_other, u[:, 1:].contiguous(), 1.0)
                 if not seat0_greedy:
                     log["logits"].append(l0 / temp)
             else:
-                logits = neighbors.scores(pools.reshape(T * SEATS, -1), cur.reshape(T * SEATS, -1), pn, pk)
-                logits = logits.reshape(T, SEATS, -1)
+                logits = neighbors.scores(pools.reshape(T * seats, -1), cur.reshape(T * seats, -1), pn, pk)
+                logits = logits.reshape(T, seats, -1)
                 l0 = actor.scores(pools[:, 0], cur[:, 0], pn[:T], pk[:T])
                 if seat0_greedy:
                     choice0 = l0.argmax(1)
@@ -224,8 +253,8 @@ def _run_tables(
                         torch.multinomial(torch.softmax(l0 / temp, 1).cpu(), 1, generator=gen).squeeze(1).to(device)
                     )
                     log["logits"].append(l0 / temp)
-                probs = torch.softmax(logits[:, 1:].reshape(T * (SEATS - 1), -1), 1).cpu()
-                choice = torch.multinomial(probs, 1, generator=gen).squeeze(1).to(device).reshape(T, SEATS - 1)
+                probs = torch.softmax(logits[:, 1:].reshape(T * (seats - 1), -1), 1).cpu()
+                choice = torch.multinomial(probs, 1, generator=gen).squeeze(1).to(device).reshape(T, seats - 1)
             if forced_prefix is not None:
                 action = forced_prefix[:, pos]
                 choice0 = torch.where(action >= 0, action, choice0)
@@ -259,33 +288,33 @@ def _run_tables(
             cur = cur.masked_fill(first, 0)
             pools[:, :, pos] = (choice + 1).to(torch.int16)
             cur = torch.roll(cur, direction, dims=1)
-    log = {k: torch.stack(v, 1).reshape(T * ROUNDS * PACK, *v[0].shape[1:]) for k, v in log.items() if v}
+    log = {k: torch.stack(v, 1).reshape(T * layout.positions, *v[0].shape[1:]) for k, v in log.items() if v}
     if trace_all:
         log["offers"] = torch.stack(offers, 1)
     return pools, log
 
 
-def late_replay_boundary(pack=PACK, passing=PASSING, seats=SEATS):
+def late_replay_boundary(layout=FOUNDATIONS):
     """Zero-based first decision with fewer remaining passes than seats in the final round."""
-    return len(passing) * pack - seats
+    return max((layout.rounds - 1) * layout.picks, layout.positions - layout.seats)
 
 
-def replay_late(model, packs, picked, step, alternatives):
+def replay_late(model, packs, picked, step, alternatives, *, layout=FOUNDATIONS):
     """Use historical offers only: each branch recomputes its own continuation picks and state."""
     import torch
 
-    if not late_replay_boundary() <= step < ROUNDS * PACK - 1 or len(packs) != ROUNDS * PACK:
+    if not late_replay_boundary(layout) <= step < layout.positions - 1 or len(packs) != layout.positions:
         raise ValueError("historical continuation is safe only after the last possible wheel")
     offers = torch.as_tensor(packs)
     choices = torch.as_tensor(picked)
     options = torch.as_tensor(alternatives)
     if len(options) != 2 or options[0] == options[1]:
         raise ValueError("expected two distinct alternatives")
-    pool = torch.zeros((2, ROUNDS * PACK), dtype=torch.long)
+    pool = torch.zeros((2, layout.positions), dtype=torch.long)
     actor = DraftSeat(model)
     with torch.no_grad():
         for t, offer in enumerate(offers):
-            r, p = divmod(t, PACK)
+            r, p = divmod(t, layout.picks)
             pn, pk = torch.full((2,), r), torch.full((2,), p)
             offer = offer[None].expand(2, -1)
             if t < step:

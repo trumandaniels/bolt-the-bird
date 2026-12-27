@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from .sim import DRAFT_INPUTS, PACK, ROUNDS, SEATS, forced_picks
+from .sim import DRAFT_INPUTS, FOUNDATIONS, PACK, ROUNDS, forced_picks
 
 
 def packed_draft_scorer(log, *, cache_model=None):
@@ -123,13 +123,13 @@ def draft_counts(ids, n_cards):
     return count[:, 1:].reshape(*ids.shape[:-1], n_cards)
 
 
-def draft_sequence(model, offers, picks):
+def draft_sequence(model, offers, picks, *, layout=FOUNDATIONS):
     """Score complete visible trajectories; the current selection is not part of its input."""
     pos = torch.arange(offers.shape[1], device=offers.device)
     before = pos[None, :] < pos[:, None]
     pools = (picks[:, None, :].long() + 1).masked_fill(~before, 0)
-    pn = (pos // PACK).expand_as(picks)
-    pk = (pos % PACK).expand_as(picks)
+    pn = (pos // layout.picks).expand_as(picks)
+    pk = (pos % layout.picks).expand_as(picks)
     inputs = tuple(x.flatten(0, 1) for x in (pools, offers, pn, pk))
     memory = None
     if model.history_mode == "prefix":
@@ -234,28 +234,31 @@ def fidelity_diagnostics(model, log, predictions, returns, sampled, correction, 
     }
 
 
-def history_targets(task, offers, picks, n_cards, *, pools=None, decks=None, labeled=None, horizon=3):
+def history_targets(
+    task, offers, picks, n_cards, *, pools=None, decks=None, labeled=None, horizon=3, layout=FOUNDATIONS
+):
     """Counts and copy exposures for an auxiliary objective, separate from all actor inputs."""
     if task == "maindeck":
         before = draft_counts(pools, n_cards)
         available = labeled[:, None, None]
         return torch.minimum(before, decks[:, None]) * available, before * available
     offered = draft_counts(offers, n_cards)
-    by_round = offered.reshape(len(picks), ROUNDS, PACK, n_cards)
+    rounds, pack, seats = layout.rounds, layout.picks, layout.seats
+    by_round = offered.reshape(len(picks), rounds, pack, n_cards)
     target, exposure = torch.zeros_like(by_round), torch.zeros_like(by_round)
-    if task == "wheel":
-        passed = by_round[:, :, :-SEATS].clone()
-        chosen = picks.reshape(len(picks), ROUNDS, PACK)[:, :, :-SEATS, None]
+    if task == "wheel" and pack > seats:
+        passed = by_round[:, :, :-seats].clone()
+        chosen = picks.long().reshape(len(picks), rounds, pack)[:, :, :-seats, None]
         passed.scatter_add_(-1, chosen, -torch.ones_like(chosen, dtype=passed.dtype))
-        returned = by_round[:, :, SEATS:]
-        complete = returned.sum(-1) == torch.arange(PACK - SEATS, 0, -1, device=picks.device)
-        full_offer = passed.sum(-1) == torch.arange(PACK - 1, SEATS - 1, -1, device=picks.device)
+        returned = by_round[:, :, seats:]
+        complete = returned.sum(-1) == torch.arange(pack - seats, 0, -1, device=picks.device)
+        full_offer = passed.sum(-1) == torch.arange(pack - 1, seats - 1, -1, device=picks.device)
         valid = (returned <= passed).all(-1) & complete & full_offer
-        exposure[:, :, :-SEATS] = passed * valid[..., None]
-        target[:, :, :-SEATS] = returned * valid[..., None]
-    elif task == "future":
+        exposure[:, :, :-seats] = passed * valid[..., None]
+        target[:, :, :-seats] = returned * valid[..., None]
+    elif task == "future" and horizon < pack:
         for k in range(1, horizon + 1):
-            target[:, :, :-horizon] += by_round[:, :, k : k + PACK - horizon]
+            target[:, :, :-horizon] += by_round[:, :, k : k + pack - horizon]
         exposure[:, :, :-horizon] = 1
     return target.reshape_as(offered), exposure.reshape_as(offered)
 

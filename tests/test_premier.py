@@ -144,6 +144,81 @@ def test_raw_17lands_histories_and_first_decks(tmp_path, monkeypatch):
         read_frozen(out, cat)
 
 
+def test_cross_set_transfer_freezes_formats_and_reports_unseen_choices(tmp_path):
+    from train import transfer_experiment
+
+    # isort: split
+    from bolt import premier_data, sim
+
+    keys = {s: [str(i) for i in range(100) if split_of(str(i)) == s][:2] for s in ("train", "val", "test")}
+    outputs = {}
+    for code, width in (("FDN", 14), ("TDM", 15), ("EOE", 13)):
+        cs = ("Reprint", f"{code} native")
+        header = ["draft_id", "draft_time", "rank", "pack_number", "pick_number", "pick", "expansion", "event_type",
+                  *(f"pack_card_{name}" for name in cs), *(f"pool_{name}" for name in cs)]  # fmt: skip
+        rows = [
+            (
+                key,
+                "2024-12-01",
+                "mythic",
+                r,
+                p,
+                cs[0],
+                code,
+                "PremierDraft",
+                width - p - ((p + j + 1) % 2 if p < width - 1 else 0),
+                (p + j + 1) % 2 if p < width - 1 else 0,
+                r * width + p,
+                0,
+            )
+            for part in keys.values()
+            for j, key in enumerate(part)
+            for r in range(3)
+            for p in range(width)
+        ]
+        source = csv_gz(tmp_path / f"{code}.csv.gz", header, rows)
+        oracle = tmp_path / f"{code}.json"
+        oracle.write_text(
+            json.dumps(
+                [{"name": name, "cmc": 1 + i, "type_line": "Sorcery", "rarity": "rare"} for i, name in enumerate(cs)]
+            )
+        )
+        outputs[code] = tmp_path / code
+        result = premier_data.freeze_transfer(outputs[code], source, oracle, code, sim.DraftFormat(width))
+        assert result["counts"]["train"]["complete"] == 2
+        assert result["layout"]["picks"] == width
+    target = premier_data.read_transfer(outputs["EOE"], splits=("val",))
+    with pytest.raises(ValueError, match="only opens"):
+        next(target.histories("test", 1))
+    args = SimpleNamespace(
+        transfer_sources=[outputs["FDN"], outputs["TDM"]], transfer_target=outputs["EOE"],
+        transfer_retention=None, transfer_features="printed", budget_seconds=30, draft_batch=1, threads=1,
+        seed=3, lr=0.001, transfer_picks=12, dev_limit=2, adapt_drafts=[1, 2], transfer_correction=True,
+        out=tmp_path / "report.json", checkpoint=tmp_path / "zero-shot.pt",
+    )  # fmt: skip
+    transfer_experiment(args)
+    report = json.loads(args.out.read_text())
+    assert report["status"] == "complete" and report["identity"]["outcome"] == "pick prediction only"
+    assert [item["picks"] for item in report["training"]] == [6, 6]
+    assert report["zero_shot"]["all"]["picks"] == report["zero_shot"]["reprints"]["picks"] == 36
+    assert report["zero_shot"]["unseen"]["picks"] == 0
+    assert [item["drafts"] for item in report["adaptation"]] == [1, 2]
+    before = torch.load(args.checkpoint, weights_only=True)
+    after = torch.load(tmp_path / "zero-shot-adapted.pt", weights_only=True)
+    assert not before["weights"]["card.identities.weight"].any()
+    assert after["weights"]["card.identities.weight"].any()
+    torch.testing.assert_close(before["weights"]["card.projection.weight"], after["weights"]["card.projection.weight"])
+    # Exclude target labels from a zero-shot run even if its training archive has become invalid.
+    part = target.manifest["arrays"]["train"]["history"][0]["file"]
+    (target.path / part).write_bytes(b"changed target labels")
+    args.adapt_drafts = []
+    args.out, args.checkpoint = tmp_path / "zero-shot.json", tmp_path / "repeat.pt"
+    transfer_experiment(args)
+    assert json.loads(args.out.read_text())["zero_shot"] == report["zero_shot"]
+    with pytest.raises(ValueError, match="changed transfer history"):
+        premier_data.read_transfer(outputs["EOE"])
+
+
 def test_table_schedule_is_independent_of_batch_and_order():
     packs, field = ["draft-a", "draft-a", "draft-b", "draft-c"], {"game-a": (0,), "game-b": (1,)}
     a, b = schedule_tables(20, "val", ["a", "b"], packs, field, 4)
