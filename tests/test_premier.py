@@ -184,6 +184,14 @@ def test_raw_17lands_histories_and_first_decks(tmp_path, monkeypatch):
         read_frozen(out, Catalog(CARDS, frozenset(CARDS[:1])))
     assert f.packs("train").tolist() == [[1] * 14 + [0]] * 3 + [[1] + [2] * 13 + [0]]
     assert f.field("train") == {keys["train"][0]: (0,) * 37 + (1,) * 4}
+    # Development does not require the unopened test archive. An actual run verifies it on claim.
+    archive = out / m["arrays"]["test"]["file"]
+    archive.rename(archive.with_suffix(".sealed"))
+    unopened = read_frozen(out, cat)
+    with pytest.raises(FileNotFoundError):
+        unopened.confirmation_panel("fixed", 30, 1, 42, output=tmp_path / "confirmation")
+    with pytest.raises(ValueError, match="require a sealed"):
+        unopened.field("test")
     d, g = m["counts"]["draft"]["train"], m["counts"]["field"]["val"]
     assert d == dict(rows=44, drafts=2, opening_packs=4, complete=1, incomplete_or_invalid_offer=1)
     # Appended sets do not change the playable FDN registry used by the frozen inputs.
@@ -433,11 +441,11 @@ def test_confirmation_retains_incumbent_on_unresolved_sensitivity_or_engine_erro
 
     good = {"independent_groups": 100, "bootstrap_95": [0.001, 0.06], "gain_bounds": [0.02, 0.05],
             "engine_errors": 0}  # fmt: skip
-    scores = {key: good.copy() for key in ("primary", "raw", "contested", "worst_decile")}
+    scores = {key: good.copy() for key in ("primary", "smart", "contested", "worst_decile")}
     assert confirmation_endpoint(scores, "stronger", 100)["decision"] == "eligible"
-    scores["raw"]["gain_bounds"] = [-0.4, 0.5]
-    assert confirmation_endpoint(scores, "stronger", 100)["failures"] == ["raw could reverse the decision"]
-    scores["raw"] = good.copy()
+    scores["smart"]["gain_bounds"] = [-0.4, 0.5]
+    assert confirmation_endpoint(scores, "stronger", 100)["failures"] == ["smart could reverse the decision"]
+    scores["smart"] = good.copy()
     scores["primary"]["bootstrap_95"] = [-0.007, 0.03]
     assert confirmation_endpoint(scores, "stronger", 100)["decision"] == "retain_incumbent"
     assert confirmation_endpoint(scores, "faster", 100)["decision"] == "eligible"

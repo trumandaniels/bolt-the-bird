@@ -286,7 +286,7 @@ def confirmation_endpoint(scores, endpoint, groups):
         failures.append("conservative observed improvement was below one percentage point")
     if any(row["engine_errors"] for row in scores.values()):
         failures.append("engine errors")
-    for name in ("raw", "contested", "worst_decile"):
+    for name in ("smart", "contested", "worst_decile"):
         if scores[name]["gain_bounds"][0] < -0.01:
             failures.append(f"{name} could reverse the decision")
     return {"decision": "eligible" if not failures else "retain_incumbent", "failures": failures}

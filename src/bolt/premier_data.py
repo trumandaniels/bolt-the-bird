@@ -595,10 +595,10 @@ class FrozenPremier:
         except FileExistsError:
             if json.loads(claim.read_text()) != owner:
                 raise ValueError("confirmation panel was already spent on a different run") from None
-        self._confirmation_open = True
         test = self.manifest["arrays"]["test"]
         if file_digest(self.path / test["file"]) != test["sha256"]:
             raise ValueError("confirmation archive changed after freezing")
+        self._confirmation_open = True
         self._load("test")
         return independent_confirmation_tables(seed, groups, deals, self._pools["test"][1], self._field["test"])
 
@@ -658,7 +658,7 @@ class FrozenPremier:
         return schedule_tables(seed, "val", ids, self._pools["val"][1], self._field["val"], deals, layout=self.layout)
 
 
-def read_frozen(path, catalog, *, benchmark=False, verify_test=True):
+def read_frozen(path, catalog, *, benchmark=False):
     path = Path(path)
     if path.is_dir():
         path /= "manifest.json"
@@ -682,7 +682,7 @@ def read_frozen(path, catalog, *, benchmark=False, verify_test=True):
     ):
         raise ValueError("incompatible Premier manifest version, schedule or catalog")
     for split, item in manifest["arrays"].items():
-        if split == "test" and not verify_test:
+        if split == "test":
             continue
         for arr in (item, *item["history"]):
             file = path.parent / arr["file"]

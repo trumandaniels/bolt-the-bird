@@ -541,7 +541,7 @@ def confirmation_decks(frozen, tables, models, neighbors, builders, cards, catal
 def confirm(a):
     runtime(a.threads)
     cards, cat = CardInfo(), Catalog.engine()
-    frozen = read_frozen(a.manifest, cat, benchmark=True, verify_test=False)
+    frozen = read_frozen(a.manifest, cat, benchmark=True)
     if frozen.manifest["cards"] != cards.names:
         raise ValueError("confirmation catalog differs from the builder input catalog")
     spec = json.loads(a.confirmation_spec.read_text())
@@ -559,9 +559,10 @@ def confirm(a):
     }
     identity = {
         "schema": "premier-confirm-v1", "manifest": frozen.manifest["id"], "spec": file_digest(a.confirmation_spec),
-        "endpoint": spec["endpoint"], "primary_pilot": "smart-1x2", "acceptable_loss": 0.01,
+        "endpoint": spec["endpoint"], "primary_pilot": "raw", "acceptable_loss": 0.01,
         "panel": spec["panel"], "bundles": bundles, "neighbors": {"original": original, "contested": contested},
         "judge": judge_id, "pilots": {k: v[1] for k, v in runners.items()}, "draft": draft_identity(),
+        "confirmation_runner": file_digest(Path(__file__)),
         "serving_sources": {name: file_digest(ROOT / "src/bolt" / f"{name}.py")
                             for name in ("practice", "service", "deck_builder", "builder_eval", "builder_checkpoint")},
         "execution": {"draft_batch": a.draft_batch, "game_batch": a.game_batch, "game_workers": a.workers},
@@ -599,8 +600,8 @@ def confirm(a):
     played = {}
     with Cache(a.out / "games.sqlite3") as cache:
         for name, neighbor, pilot in (
-            ("primary", "original", "smart-1x2"), ("raw", "original", "raw"),
-            ("contested", "contested", "smart-1x2"),
+            ("primary", "original", "raw"), ("smart", "original", "smart-1x2"),
+            ("contested", "contested", "raw"),
         ):  # fmt: skip
             if neighbor == "contested" or name == "primary":
                 decks = confirmation_decks(frozen, tables, models, neighbors[neighbor], builders, cards, cat,
