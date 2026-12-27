@@ -4,12 +4,117 @@ the vocabulary; cards not in the pack are masked to -inf.
 Card ids are stored +1 so 0 can mean "empty slot".
 """
 
+import hashlib
+import json
+
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from .sim import PACK, PASSING, ROUNDS
 
 N_POS = ROUNDS * PACK
+
+
+def catalog_digest(names):
+    return hashlib.sha256(json.dumps(names, ensure_ascii=False, separators=(",", ":")).encode()).digest()
+
+
+def encoding_digest(vectors, catalog):
+    values = vectors.detach().cpu().contiguous()
+    h = hashlib.sha256(b"bolt-frozen-card-v1" + catalog)
+    h.update(str(tuple(values.shape)).encode())
+    h.update(memoryview(values.numpy()).cast("B"))
+    return h.digest()
+
+
+class CachedCards(nn.Module):
+    """Standalone frozen catalog vectors, with an optional trainable task-specific projection."""
+
+    def __init__(self, vectors, catalog, output, padded):
+        super().__init__()
+        if vectors.ndim != 2 or vectors.dtype != torch.float32 or not torch.isfinite(vectors).all():
+            raise ValueError("expected finite FP32 catalog vectors")
+        self.embedding_dim = output
+        self.register_buffer("weight", F.pad(vectors, (0, 0, 1, 0)) if padded else vectors.clone())
+        self.register_buffer("frozen_catalog", torch.tensor(list(catalog), dtype=torch.uint8))
+        self.register_buffer("frozen_digest", torch.tensor(list(encoding_digest(vectors, catalog)), dtype=torch.uint8))
+        self.projection = (
+            nn.Linear(vectors.shape[1], output, bias=False) if vectors.shape[1] != output else nn.Identity()
+        )
+
+    def forward(self, ids):
+        return self.projection(F.embedding(ids, self.weight))
+
+    @classmethod
+    def restore(cls, state, output, n_cards, *, padded, names=None):
+        vectors = state["card.weight"]
+        offset = int(padded)
+        catalog = bytes(state["card.frozen_catalog"].tolist())
+        digest = bytes(state["card.frozen_digest"].tolist())
+        if (
+            len(vectors) != n_cards + offset
+            or (names is not None and catalog != catalog_digest(names))
+            or (padded and vectors[0].any())
+            or digest != encoding_digest(vectors[offset:], catalog)
+        ):
+            raise ValueError("frozen card encoder digest or catalog mismatch")
+        return cls(vectors[offset:], catalog, output, padded)
+
+
+def use_card_vectors(model, artifact, names, *, padded):
+    vectors = artifact["vectors"]
+    catalog = catalog_digest(names)
+    if (
+        artifact["version"] != 1
+        or artifact["names"] != names
+        or len(vectors) != len(names)
+        or artifact["digest"] != encoding_digest(vectors, catalog).hex()
+    ):
+        raise ValueError("frozen card encoder digest or catalog mismatch")
+    model.card = CachedCards(vectors, catalog, model.card.embedding_dim, padded).to(model.card.weight.device)
+
+
+def fit_card_vectors(printed, labels, *, shared, steps, seed, width=64):
+    """Fit on aggregated train-only choice/keep counts, with the same features and task losses."""
+    printed = torch.as_tensor(printed)
+    labels = torch.as_tensor(labels, dtype=torch.float32)
+    if printed.ndim != 2 or labels.shape != (2, 2, len(printed)) or not (labels[:, 0] > 0).any(-1).all():
+        raise ValueError("need train exposures for both encoding tasks")
+    exposure, targets = labels.unbind(1)
+    if (targets < 0).any() or (targets > exposure).any():
+        raise ValueError("encoder labels must count successes within exposures")
+
+    class Encoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.id = nn.Parameter(torch.zeros((len(printed), width)))
+            self.features = nn.Sequential(nn.Linear(printed.shape[1], width), nn.GELU(), nn.Linear(width, width))
+            self.norm = nn.LayerNorm(width)
+
+        def forward(self):
+            return self.norm(self.features(printed) + self.id)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        first = Encoder()
+        second = first if shared else Encoder()
+        if not shared:
+            second.load_state_dict(first.state_dict())
+        readout = nn.ModuleList(nn.Linear(width, 1) for _ in range(2))
+    parameters = [*first.parameters(), *(() if shared else second.parameters()), *readout.parameters()]
+    opt = torch.optim.Adam(parameters, lr=0.01)
+    for _ in range(steps):
+        a = first()
+        b = a if shared else second()
+        scores = torch.stack((readout[0](a).squeeze(-1), readout[1](b).squeeze(-1)))
+        loss = ((F.softplus(scores) * exposure - scores * targets).sum(-1) / exposure.sum(-1)).sum()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        a = first().contiguous()
+        return a, a if shared else second().contiguous()
 
 
 def to_vocab(token_logits: torch.Tensor, pack: torch.Tensor, n_cards: int) -> torch.Tensor:

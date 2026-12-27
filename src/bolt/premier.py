@@ -373,13 +373,13 @@ def deck_ids(counts):
     return tuple(np.repeat(np.arange(len(counts)), counts).tolist())
 
 
-def load_draft_weights(path, n, *, expected=None, judge=False):
+def load_draft_weights(path, n, *, expected=None, judge=False, names=None):
     import hashlib
 
     import torch
 
     from .judge import DeckJudge
-    from .models import DraftTransformer
+    from .models import CachedCards, DraftTransformer
 
     cls = DeckJudge if judge else DraftTransformer
     with path.open("rb") as f:
@@ -389,6 +389,8 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
         f.seek(0)
         state = torch.load(f, map_location="cpu", weights_only=True)
     model = cls(n)
+    if not judge and "card.frozen_digest" in state:
+        model.card = CachedCards.restore(state, model.card.embedding_dim, n, padded=True, names=names)
     if not judge and "history_is_prefix" in state:
         width = state["history.weight_hh_l0"].shape[1]
         model.configure_history("prefix" if state["history_is_prefix"] else "state", width)
@@ -407,4 +409,6 @@ def load_draft_weights(path, n, *, expected=None, judge=False):
             residual=model.residual is not None,
             history=model.history_mode,
         )
+        if "card.frozen_digest" in state:
+            config["encoder"] = bytes(model.card.frozen_digest.tolist()).hex()
     return model, {"file": path.name, "sha256": digest, "config": config}

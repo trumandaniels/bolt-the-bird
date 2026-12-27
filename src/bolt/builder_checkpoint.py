@@ -8,6 +8,7 @@ import torch
 
 from .deck_builder import DeckBuilder
 from .deck_strength import DeckStrength
+from .models import CachedCards
 from .play_arena import fingerprint
 
 VERSION = 1
@@ -51,10 +52,17 @@ def load(path, kind, cards, catalog):
     ):
         raise ValueError("incompatible checkpoint kind, version or card catalog")
     model = MODELS[kind](cards, **payload["config"]) if kind == "builder" else MODELS[kind](**payload["config"])
+    if kind == "builder" and "card.frozen_digest" in payload["weights"]:
+        model.card = CachedCards.restore(
+            payload["weights"], model.config["d"], cards.n, padded=False, names=cards.names
+        )
     model.load_state_dict(payload["weights"])
-    return model.eval(), {
+    info = {
         "file": Path(path).name,
         "sha256": digest,
         "config": model.config,
         "provenance": payload["provenance"],
     }
+    if kind == "builder" and "card.frozen_digest" in payload["weights"]:
+        info["encoder"] = bytes(model.card.frozen_digest.tolist()).hex()
+    return model.eval(), info

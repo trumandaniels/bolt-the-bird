@@ -16,6 +16,8 @@ from eval_premier import add_pilot, add_weights, draft_identity, game_workers, p
 
 # isort: split
 from bolt.cards import CardInfo
+
+# isort: split
 from bolt.data import ROOT
 from bolt.play_arena import Catalog, bootstrap
 
@@ -454,18 +456,25 @@ def train(args, start, meter):
     chosen = benchmark["development_incumbent"]
     paths = released_paths(args)
     model, model_id = load_draft_weights(
-        args.init or paths[chosen], cards.n, expected=None if args.init else RELEASED[chosen]
+        args.init or paths[chosen], cards.n, expected=None if args.init else RELEASED[chosen], names=cards.names
     )
     neighbors, neighbor_id = load_draft_weights(
-        args.neighbors or args.human, cards.n, expected=None if args.neighbors else RELEASED["human_model"]
+        args.neighbors or args.human,
+        cards.n,
+        expected=None if args.neighbors else RELEASED["human_model"],
+        names=cards.names,
     )
     ref, ref_id = load_draft_weights(
         args.kl_reference or args.init or paths[chosen],
         cards.n,
         expected=None if args.kl_reference or args.init else RELEASED[chosen],
+        names=cards.names,
     )
     baseline, baseline_id = load_draft_weights(
-        args.baseline or paths[chosen], cards.n, expected=None if args.baseline else RELEASED[chosen]
+        args.baseline or paths[chosen],
+        cards.n,
+        expected=None if args.baseline else RELEASED[chosen],
+        names=cards.names,
     )
     judge, judge_id = load_draft_weights(args.judge, cards.n, judge=True, expected=RELEASED["judge_b"])
     play, pilot, execution = pilot_runner(

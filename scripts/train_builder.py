@@ -2,22 +2,26 @@
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-from bolt.builder_checkpoint import save
+# isort: split
 from bolt.builder_data import freeze_builder, read_builder
-from bolt.cards import CardInfo
 from bolt.data import DATA, ROOT
 from bolt.deck_builder import DeckBuilder
 from bolt.deck_strength import DeckStrength, OutcomeData, prediction_metrics
 from bolt.judge import SKILL_REF
 from bolt.play_arena import Catalog
-from bolt.premier import RELEASED, atomic_json, load_draft_weights
 from bolt.premier_data import read_frozen
+
+# isort: split
+from bolt.builder_checkpoint import save
+from bolt.cards import CardInfo
+from bolt.premier import RELEASED, atomic_json, load_draft_weights
 
 
 def _finite(value):
@@ -27,8 +31,17 @@ def _finite(value):
 
 
 def supervised(a, cards, catalog):
+    from bolt import models
+
+    start = time.monotonic()
+    deadline = start + getattr(a, "budget_seconds", float("inf"))
     data = read_builder(a.data, cards, catalog)
     model = DeckBuilder(cards)
+    encoder = None
+    if getattr(a, "card_encoder", None):
+        artifact = torch.load(a.card_encoder, map_location="cpu", weights_only=True)
+        models.use_card_vectors(model, artifact, cards.names, padded=False)
+        encoder = {"digest": artifact["digest"], "provenance": artifact["provenance"]}
     optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr)
     rng = np.random.default_rng(a.seed)
     best = float("inf")
@@ -40,6 +53,9 @@ def supervised(a, cards, catalog):
             loss_sum, n = 0.0, 0
             with torch.set_grad_enabled(train):
                 for pools, decks in data.batches(split, a.batch, rng=rng if train else None, limit=a.limit):
+                    if time.monotonic() >= deadline:
+                        print(json.dumps({"status": "budget_reached", "elapsed_seconds": time.monotonic() - start}))
+                        return
                     loss = _finite(model.loss(pools, decks))
                     if train:
                         optimizer.zero_grad(set_to_none=True)
@@ -65,6 +81,8 @@ def supervised(a, cards, catalog):
                     "epoch": epoch,
                     "seed": a.seed,
                     "limit_per_split": a.limit,
+                    "encoder": encoder,
+                    "elapsed_seconds": time.monotonic() - start,
                     **stats,
                 },
             )
@@ -164,6 +182,10 @@ def main():
     supervised_parser = commands.add_parser("supervised", help="fit on train, select by human validation loss")
     supervised_parser.add_argument("--data", type=Path, required=True)
     supervised_parser.add_argument("--limit", type=int, help="limit examples per split per epoch for a small run")
+    supervised_parser.add_argument(
+        "--card-encoder", type=Path, help="package pretrained catalog vectors in the builder"
+    )
+    supervised_parser.add_argument("--budget-seconds", type=float, default=float("inf"))
     strength_parser = commands.add_parser("strength", help="fit on simulated outcomes and compare with judge B")
     strength_parser.add_argument("--train-games", type=Path, nargs="+", required=True)
     strength_parser.add_argument("--val-games", type=Path, nargs="+", required=True)
@@ -184,7 +206,7 @@ def main():
         data = freeze_builder(a.out, read_frozen(a.manifest, catalog), a.game_data, cards, catalog)
         print(json.dumps({k: data[k] for k in ("id", "scope", "counts", "ranks")}, indent=2))
     else:
-        if min(a.threads, a.batch, a.epochs, a.lr) <= 0 or a.seed < 0:
+        if min(a.threads, a.batch, a.epochs, a.lr, getattr(a, "budget_seconds", float("inf"))) <= 0 or a.seed < 0:
             ap.error("use positive threads, batch, epochs and rate, and a nonnegative seed")
         torch.set_num_threads(a.threads)
         torch.manual_seed(a.seed)

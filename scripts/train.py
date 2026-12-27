@@ -6,6 +6,7 @@ python scripts/train.py --model transformer --epochs 3
 
 import argparse
 import json
+import resource
 import time
 from pathlib import Path
 
@@ -126,7 +127,7 @@ def run_draft_epoch(model, auxiliary, task, episodes, opt, labels, deadline):
 
 
 def premier_imitation(a):
-    from bolt import builder_data, cards, play_arena, premier, premier_data
+    from bolt import builder_data, cards, models, play_arena, premier, premier_data
 
     start = time.monotonic()
     deadline = start + a.budget_seconds
@@ -138,13 +139,18 @@ def premier_imitation(a):
     frozen = premier_data.read_frozen(a.premier, catalog, benchmark=not a.fixture)
     names = frozen.manifest["cards"]
     if a.init:
-        model, initial = premier.load_draft_weights(Path(a.init), len(names))
+        model, initial = premier.load_draft_weights(Path(a.init), len(names), names=names)
         if model.history_mode and a.history_mode != model.history_mode:
             raise ValueError("initial draft checkpoint uses a different history mode")
     else:
         model, initial = MODELS["transformer"](len(names)), None
     if not model.history_mode:
         model.configure_history(a.history_mode)
+    encoder = None
+    if a.card_encoder:
+        artifact = torch.load(a.card_encoder, map_location="cpu", weights_only=True)
+        models.use_card_vectors(model, artifact, names, padded=True)
+        encoder = {"digest": artifact["digest"], "provenance": artifact["provenance"]}
     auxiliary = None
     labels = {"train": {}, "val": {}}
     builder_id = None
@@ -172,6 +178,7 @@ def premier_imitation(a):
         "history_mode": a.history_mode,
         "auxiliary": a.auxiliary,
         "builder_labels": builder_id,
+        "encoder": encoder,
         "seed": a.seed,
         "threads": a.threads,
         "parameters": sum(p.numel() for p in model.parameters()),
@@ -224,6 +231,71 @@ def premier_imitation(a):
     return history
 
 
+def premier_encoder(a):
+    from bolt import builder_data, cards, data, models, play_arena, premier, premier_data, sim
+
+    start = time.monotonic()
+    torch.set_num_threads(a.threads)
+    catalog = play_arena.Catalog.engine()
+    info = cards.CardInfo()
+    frozen = premier_data.read_frozen(a.premier, catalog, benchmark=not a.fixture)
+    builds = builder_data.read_builder(a.builder_data, info, catalog)
+    if builds.manifest["premier"] != frozen.manifest["id"] or info.names != frozen.manifest["cards"]:
+        raise ValueError("encoder needs draft and builder labels from the same Premier histories")
+    oracle = a.oracle or data.ASSETS / "FDN_oracle.json"
+    printed = cards.printed_features(info, json.loads(oracle.read_text()))
+    labels = np.zeros((2, 2, info.n), dtype=np.int64)
+    for _, offers, picks in frozen.histories("train", a.draft_batch, limit=a.draft_limit):
+        if time.monotonic() - start > a.budget_seconds:
+            raise TimeoutError("encoder budget ended before train histories were counted")
+        free = ~sim.forced_picks(torch.from_numpy(offers))[0].numpy()
+        distinct = np.sort(offers[free], axis=1)
+        unique = np.diff(distinct, axis=1, prepend=0) > 0
+        labels[0, 0] += np.bincount(distinct[unique] - 1, minlength=info.n)
+        labels[0, 1] += np.bincount(picks[free], minlength=info.n)
+    for pools, decks in builds.batches("train", a.draft_batch, limit=a.draft_limit):
+        if time.monotonic() - start > a.budget_seconds:
+            raise TimeoutError("encoder budget ended before train pools were counted")
+        labels[1, 0] += pools.sum(0, dtype=np.int64)
+        labels[1, 1] += np.minimum(pools, decks).sum(0, dtype=np.int64)
+    train_seconds = time.monotonic()
+    shared = a.encoder_layout == "shared"
+    actor, builder = models.fit_card_vectors(printed, labels, shared=shared, steps=a.encoder_steps, seed=a.seed)
+    out = a.out
+    out.mkdir(parents=True, exist_ok=False)
+    provenance = {
+        "layout": a.encoder_layout,
+        "premier": frozen.manifest["id"],
+        "builder": builds.manifest["id"],
+        "oracle": premier_data.file_digest(oracle),
+        "features": cards.PRINTED_FEATURES,
+        "steps": a.encoder_steps,
+        "train_limit_per_task": a.draft_limit,
+        "seed": a.seed,
+        "counts_seconds": train_seconds - start,
+    }
+    if time.monotonic() - start > a.budget_seconds:
+        raise TimeoutError("encoder fitting exceeded its elapsed budget")
+    catalog_id = models.catalog_digest(info.names)
+    artifacts = {}
+    for role, vec in (("drafter", actor), ("builder", builder)):
+        digest = models.encoding_digest(vec, catalog_id).hex()
+        artifacts[role] = {"digest": digest, "bytes": vec.numel() * vec.element_size()}
+        torch.save(
+            {"version": 1, "names": info.names, "vectors": vec, "digest": digest, "provenance": provenance},
+            out / f"{role}.pt",
+        )
+    premier.atomic_json(
+        out / "report.json",
+        {
+            "provenance": provenance,
+            "artifacts": artifacts,
+            "elapsed_seconds": time.monotonic() - start,
+            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        },
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", choices=list(MODELS), default="mlp")
@@ -238,6 +310,10 @@ def main():
     ap.add_argument("--history-mode", choices=("prefix", "state"), default="prefix")
     ap.add_argument("--auxiliary", choices=("none", "wheel", "maindeck", "future"), default="none")
     ap.add_argument("--builder-data", type=Path)
+    ap.add_argument("--encoder-layout", choices=("shared", "separate"), help="fit train-only catalog vectors")
+    ap.add_argument("--encoder-steps", type=int, default=200)
+    ap.add_argument("--oracle", type=Path, help="printed metadata (rules text is not used)")
+    ap.add_argument("--card-encoder", type=Path, help="package pretrained catalog vectors in the drafter")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--checkpoint", type=Path)
     ap.add_argument("--fixture", action="store_true")
@@ -249,13 +325,20 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
     if a.premier:
-        if not a.out or not a.checkpoint or (a.auxiliary == "maindeck" and not a.builder_data):
-            ap.error("Premier imitation needs --out and --checkpoint; maindeck also needs --builder-data")
-        counts = (a.draft_batch, a.threads, a.epochs, a.budget_seconds, a.lr)
+        counts = (a.draft_batch, a.threads, a.epochs, a.budget_seconds, a.lr, a.encoder_steps)
         if min(counts) <= 0 or any(x is not None and x <= 0 for x in (a.draft_limit, a.dev_limit)) or a.seed < 0:
             ap.error("use positive Premier budgets and counts and a nonnegative seed")
-        premier_imitation(a)
+        if a.encoder_layout:
+            if not a.out or not a.builder_data or a.out.exists():
+                ap.error("encoder fitting needs --builder-data and a new --out directory")
+            premier_encoder(a)
+        else:
+            if not a.out or not a.checkpoint or (a.auxiliary == "maindeck" and not a.builder_data):
+                ap.error("Premier imitation needs --out and --checkpoint; maindeck also needs --builder-data")
+            premier_imitation(a)
         return
+    if a.encoder_layout or a.card_encoder:
+        ap.error("card encoder experiments require --premier")
     name = a.name or a.model
 
     device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
