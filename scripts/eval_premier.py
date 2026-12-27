@@ -2,10 +2,13 @@
 
 import argparse
 import json
+import subprocess
+import sys
 from functools import partial
 from math import ceil, isfinite
 from pathlib import Path
-from time import monotonic
+from tempfile import TemporaryDirectory
+from time import monotonic, perf_counter
 
 from bolt.cards import CardInfo
 from bolt.data import ROOT
@@ -538,6 +541,178 @@ def confirmation_decks(frozen, tables, models, neighbors, builders, cards, catal
     return result
 
 
+def replay_serving(cards, packs, model, released, neighbor, seeds):
+    """Exercise real HTTP requests and compare the policy's distinct-card orders on identical histories."""
+    import numpy as np
+    import torch
+    from fastapi.testclient import TestClient
+
+    # isort: split
+    from bolt.practice import PracticeDraft
+
+    # isort: split
+    from bolt.rl import draft_sequence
+    from bolt.service import Kit, create_app
+
+    kit = Kit(cards, released, neighbor, None, packs, None, history_coach=model)
+    captured, timings, cases = [], [], []
+    key = {"X-Bolt-Key": "premier-local-serving-check"}
+
+    def track(_module, _inputs, logits):
+        captured.append(logits[0].detach())
+
+    def order(logits, legal):
+        return sorted(legal, key=lambda c: (-float(logits[c]), c))
+
+    hook = model.register_forward_hook(track)
+    try:
+        with TestClient(create_app(kit, key=key["X-Bolt-Key"])) as session:
+            stateless = [cards.names[int(c) - 1] for c in packs[0] if c]
+            request = {"set": "FDN", "pack": stateless, "pack_number": 1, "pick_number": 1}
+            reply = session.post("/v1/draft/pick", headers=key, json=request)
+            reply.raise_for_status()
+            if captured or set(stateless) != {row["name"] for row in reply.json()["ranked"]}:
+                raise ValueError("stateless requests changed their policy or legal-card ranking")
+            for seed in seeds:
+                practice = PracticeDraft(packs, neighbor, model, cards.n, seed)
+                # The action schedule does not depend on the model being timed.
+                while not practice.done:
+                    pack = practice.human_pack()
+                    take = min(pack) if seed % 2 == 0 else max(pack)
+                    practice.pick(pack.index(take))
+                practice_scores = captured.copy()
+                captured.clear()
+                taken = [row["took"] for row in practice.log]
+                redraft = practice.redraft_with_coach(taken)
+                if any(row["pack"] != ref["pack"] for row, ref in zip(redraft.log, practice.log, strict=True)):
+                    raise ValueError("redraft did not recreate the observed history")
+                redraft_scores = captured.copy()
+                captured.clear()
+                reply = session.post("/v1/draft", headers=key, json={"set": "FDN", "seed": seed, "bots": "human"})
+                reply.raise_for_status()
+                state = reply.json()["state"]
+                for actual, step in zip(taken, practice.log, strict=True):
+                    if [card["card_id"] for card in state["pack"]] != step["pack"]:
+                        raise ValueError("service and practice did not observe the same offers")
+                    start = perf_counter()
+                    reply = session.post(
+                        f"/v1/draft/{state['draft_id']}/pick", headers=key,
+                        json={"version": state["version"], "card_id": actual},
+                    )  # fmt: skip
+                    timings.append((perf_counter() - start) * 1000)
+                    reply.raise_for_status()
+                    state = reply.json()
+                if [c["card_id"] for c in state["pool"]] != taken or not state["done"]:
+                    raise ValueError("service did not replay the selected actions")
+                service_scores = captured.copy()
+                offers = [
+                    [c + 1 for c in step["pack"]] + [0] * (packs.shape[1] - len(step["pack"])) for step in practice.log
+                ]
+                with torch.no_grad():
+                    scores, _, _ = draft_sequence(model, torch.tensor([offers]), torch.tensor([taken]))
+                deviated = False
+                for position, (sim, prac, red, svc, step) in enumerate(
+                    zip(scores[0], practice_scores, redraft_scores, service_scores, practice.log, strict=True)
+                ):
+                    legal = sorted(set(step["pack"]))
+                    rankings = {
+                        name: order(logits, legal)
+                        for name, logits in (
+                            ("simulation", sim),
+                            ("practice", prac),
+                            ("redraft", red),
+                            ("service", svc),
+                        )
+                    }
+                    if any(rank != rankings["simulation"] for rank in rankings.values()):
+                        raise ValueError(f"serving replay disagrees at seed {seed}, pick {position + 1}")
+                    cases.append(
+                        {
+                            "seed": seed,
+                            "position": position,
+                            "legal": legal,
+                            "human_deviation": deviated,
+                            "pack_has_duplicates": len(legal) < len(step["pack"]),
+                            "rankings": rankings,
+                        }
+                    )
+                    deviated |= step["took"] != rankings["simulation"][0]
+                captured.clear()
+    finally:
+        hook.remove()
+    if not any(case["human_deviation"] and case["pack_has_duplicates"] for case in cases):
+        raise ValueError("use development seeds with duplicate offers after a human deviation")
+    return {"median_pick_ms": float(np.median(timings)), "p95_pick_ms": float(np.percentile(timings, 95))}, cases
+
+
+def serving_sources():
+    return {
+        name: file_digest(ROOT / "src/bolt" / f"{name}.py")
+        for name in ("practice", "service", "deck_builder", "builder_eval", "builder_checkpoint", "rl", "sim", "models")
+    }
+
+
+def measure_serving(a):
+    settings = json.loads(a.confirmation_spec.read_text())
+    if a.out.exists():
+        raise ValueError("serving evidence requires a new output file")
+    paths = deployment_paths(settings)
+    if a.measure_serving_arm:
+        import resource
+
+        runtime(a.threads)
+        cards, cat = CardInfo(), Catalog.engine()
+        frozen = read_frozen(a.manifest, cat, benchmark=True)
+        if frozen.manifest["cards"] != cards.names:
+            raise ValueError("serving measurement catalog differs from the checkpoint catalog")
+        bundles = bundle_identity(settings, paths, cards, cat)
+        arm = a.measure_serving_arm
+        policy, _ = load_draft_weights(
+            paths[arm]["drafter"], cards.n, expected=bundles[arm]["drafter"], names=cards.names
+        )
+        # Separate instances ensure a stateless request cannot masquerade as a candidate call.
+        released, _ = load_draft_weights(a.service, cards.n, expected=RELEASED[SERVICE])
+        neighbor, _ = load_draft_weights(a.human, cards.n, expected=RELEASED["human_model"])
+        measured, cases = replay_serving(cards, frozen.packs("val"), policy, released, neighbor, a.serving_seeds)
+        measured["peak_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        atomic_json(
+            a.out, {"manifest": frozen.manifest["id"], "bundle": bundles, "measurements": measured, "cases": cases}
+        )
+        return
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=a.out.parent, prefix=".serving-") as folder:
+        reports = {}
+        for arm in ("incumbent", "candidate"):
+            target = Path(folder) / f"{arm}.json"
+            subprocess.run(
+                [sys.executable, __file__, "--measure-serving-arm", arm, "--manifest", str(a.manifest), "--out",
+                 str(target), "--confirmation-spec", str(a.confirmation_spec), "--human", str(a.human),
+                 "--service", str(a.service), "--threads", str(a.threads), "--serving-seeds", *map(str, a.serving_seeds)],
+                check=True,
+            )  # fmt: skip
+            reports[arm] = json.loads(target.read_text())
+        incumbent, candidate = reports["incumbent"], reports["candidate"]
+        if any(incumbent[k] != candidate[k] for k in ("bundle", "manifest")):
+            raise ValueError("serving arms did not measure the same frozen inputs")
+        atomic_json(
+            a.out,
+            {
+                "manifest": candidate["manifest"],
+                "bundle": candidate["bundle"],
+                "threads": a.threads,
+                "seeds": a.serving_seeds,
+                "sources": serving_sources(),
+                "runner": file_digest(__file__),
+                "stateless_released_policy": RELEASED[SERVICE],
+                "budgets": settings["serving"]["budgets"],
+                "measurements": {arm: report["measurements"] for arm, report in reports.items()},
+                "history_replays": candidate["cases"],
+                "incumbent_history_replays": incumbent["cases"],
+                "scope": "development draft-session HTTP in separate processes; player not loaded",
+            },
+        )
+
+
 def confirm(a):
     runtime(a.threads)
     cards, cat = CardInfo(), Catalog.engine()
@@ -547,7 +722,16 @@ def confirm(a):
     spec = json.loads(a.confirmation_spec.read_text())
     paths = deployment_paths(spec)
     bundles = bundle_identity(spec, paths, cards, cat)
-    ready = verify_readiness(spec, bundles, frozen.manifest)
+    serving = json.loads(a.serving_evidence.read_text())
+    if (
+        serving["manifest"] != frozen.manifest["id"]
+        or serving["budgets"] != spec["serving"]["budgets"]
+        or serving["sources"] != serving_sources()
+        or serving["runner"] != file_digest(__file__)
+        or serving["threads"] != a.threads
+    ):
+        raise ValueError("serving evidence must match the frozen development, budgets and runtime")
+    ready = verify_readiness(spec | {"serving": serving}, bundles, frozen.manifest)
     original = file_digest(a.human)
     contested = file_digest(a.contested_neighbors)
     judge_id = file_digest(a.judge)
@@ -562,9 +746,8 @@ def confirm(a):
         "endpoint": spec["endpoint"], "primary_pilot": "raw", "acceptable_loss": 0.01,
         "panel": spec["panel"], "bundles": bundles, "neighbors": {"original": original, "contested": contested},
         "judge": judge_id, "pilots": {k: v[1] for k, v in runners.items()}, "draft": draft_identity(),
-        "confirmation_runner": file_digest(Path(__file__)),
-        "serving_sources": {name: file_digest(ROOT / "src/bolt" / f"{name}.py")
-                            for name in ("practice", "service", "deck_builder", "builder_eval", "builder_checkpoint")},
+        "confirmation_runner": file_digest(__file__),
+        "serving_evidence": file_digest(a.serving_evidence),
         "execution": {"draft_batch": a.draft_batch, "game_batch": a.game_batch, "game_workers": a.workers},
     }  # fmt: skip
     identity = json.loads(json.dumps(identity, allow_nan=False))
@@ -595,7 +778,7 @@ def confirm(a):
     field = frozen.field("test")
     atomic_json(a.out / "tables.json", tables)
     rollback = {key: str(file) if file else None for key, file in paths["incumbent"].items()}
-    report = record | {"status": "running", "rollback_inputs": rollback, "serving": spec["serving"]}
+    report = record | {"status": "running", "rollback_inputs": rollback, "serving": serving}
     atomic_json(report_path, report)
     played = {}
     with Cache(a.out / "games.sqlite3") as cache:
@@ -670,7 +853,15 @@ def main():
         "--seal-confirmation", type=Path, help="freeze a development-selected protocol to a new file"
     )
     confirmation.add_argument("--run-confirmation", type=Path, help="run only the previously sealed confirmation")
-    ap.add_argument("--confirmation-spec", type=Path, help="frozen bundle, panel, readiness and serving evidence JSON")
+    confirmation.add_argument(
+        "--measure-serving", action="store_true", help="capture matched development HTTP evidence"
+    )
+    confirmation.add_argument("--measure-serving-arm", choices=("incumbent", "candidate"), help=argparse.SUPPRESS)
+    ap.add_argument("--serving-seeds", type=int, nargs="+", default=[42, 43, 44, 45])
+    ap.add_argument("--confirmation-spec", type=Path, help="frozen bundle, panel, readiness and serving budgets JSON")
+    ap.add_argument(
+        "--serving-evidence", type=Path, help="development replay and measurement report from --measure-serving"
+    )
     ap.add_argument("--contested-neighbors", type=Path, help="checkpoint for the matched contested-lane assessment")
     add_weights(ap)
     add_pilot(ap)
@@ -680,9 +871,19 @@ def main():
     if min(a.threads, a.max_moves, a.max_turns, a.draft_batch, a.game_batch) < 1:
         ap.error("use positive limits and batch sizes")
     a.workers = game_workers(ap, a)
+    if a.measure_serving or a.measure_serving_arm:
+        if (
+            a.fixture or not a.confirmation_spec or min(a.serving_seeds) < 0
+            or not 2 <= len(set(a.serving_seeds)) == len(a.serving_seeds)
+        ):  # fmt: skip
+            ap.error("serving measurements require production inputs and two or more distinct development seeds")
+        measure_serving(a)
+        return
     if a.seal_confirmation or a.run_confirmation:
-        if a.fixture or a.low_cost or not a.confirmation_spec or not a.contested_neighbors:
-            ap.error("confirmation requires production pilots, a readiness spec, and contested neighbors")
+        if a.fixture or a.low_cost or not a.confirmation_spec or not a.contested_neighbors or not a.serving_evidence:
+            ap.error(
+                "confirmation requires production pilots, a readiness spec, contested neighbors and serving evidence"
+            )
         result = confirm(a)
         print(json.dumps({"seal": result["seal"], "decision": result.get("decision", "not_opened")}))
         return

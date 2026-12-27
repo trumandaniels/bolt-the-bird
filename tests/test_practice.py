@@ -4,8 +4,13 @@ import numpy as np
 import pytest
 import torch
 
+# isort: split
 from bolt.models import DraftTransformer, to_vocab
+
+# isort: split
 from bolt.practice import PracticeDraft
+
+# isort: split
 from bolt.rl import draft_sequence
 
 N_CARDS = 40
@@ -106,6 +111,19 @@ def test_bolt_in_your_seat_redrafts_from_the_same_opening_packs():
     assert bolt.packs_by_round[0].tolist() == d.packs_by_round[0].tolist()
     assert bolt.done and len(bolt.pools()[0]) == 42
     assert all(e["took"] == e["coach_top"] for e in bolt.log), "Bolt takes its own top pick"
+
+
+def test_redraft_preserves_supplied_deviation_then_takes_coach_picks():
+    d = new(3)
+    first = max(d.human_pack())
+    d.pick(d.human_pack().index(first))
+    replay = d.redraft_with_coach([first])
+    assert replay.log[0] == d.log[0]
+    assert all(row["took"] == row["coach_top"] for row in replay.log[1:])
+    with pytest.raises(ValueError, match="was not offered"):
+        d.redraft_with_coach([-1])
+    with pytest.raises(ValueError, match="exceeds"):
+        d.redraft_with_coach([first] * 43)
 
 
 def test_redraft_prefers_a_distinct_card_before_splitting_probabilities():

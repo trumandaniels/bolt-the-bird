@@ -5,6 +5,7 @@ import pytest
 pytest.importorskip("bolt_engine")
 from fastapi.testclient import TestClient  # noqa: E402
 
+# isort: split
 from bolt.service import create_app, load_kit  # noqa: E402
 
 KEY = {"X-Bolt-Key": "test-key"}
@@ -97,6 +98,34 @@ def test_recurrent_coach_is_only_used_for_history_bearing_sessions(cards):
             assert len(events) == 1 and events[0][:2] == (1, 1)
     finally:
         hook.remove()
+
+
+def test_confirmation_serving_evidence_uses_real_session_replays(cards):
+    import numpy as np
+    import torch
+
+    # isort: split
+    from eval_premier import replay_serving
+
+    # isort: split
+    from bolt.models import DraftTransformer
+
+    torch.manual_seed(17)
+    model = DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    model.configure_history("prefix", width=8)
+    released = DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    neighbor = DraftTransformer(cards.n, d=8, layers=1, heads=2).eval()
+    packs = np.tile([1] * 12 + [2, 3, 0], (8, 1))
+    measured, cases = replay_serving(cards, packs, model, released, neighbor, (42, 43))
+    assert measured["p95_pick_ms"] >= measured["median_pick_ms"] > 0
+    assert {(c["seed"], c["position"]) for c in cases} == {(s, p) for s in (42, 43) for p in range(42)}
+    duplicate = next(c for c in cases if c["human_deviation"] and c["pack_has_duplicates"] and len(c["legal"]) > 1)
+    rankings = duplicate["rankings"]
+    assert set(rankings) == {"simulation", "practice", "redraft", "service"}
+    assert sorted(rankings["service"]) == duplicate["legal"]
+    assert all(order == rankings["simulation"] for order in rankings.values())
+    with pytest.raises(ValueError, match="stateless requests changed"):
+        replay_serving(cards, packs, released, released, neighbor, (42, 43))
 
 
 def test_unknown_names_are_named_never_dropped(client, names):

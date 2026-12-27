@@ -90,9 +90,16 @@ class PracticeDraft:
             if not self.done:
                 self.cur = torch.as_tensor(self.packs_by_round[self.round].copy())
 
-    def redraft_with_coach(self) -> "PracticeDraft":
-        """The same table from the same opening packs, with Bolt taking its top pick in your seat."""
+    def redraft_with_coach(self, prefix=()) -> "PracticeDraft":
+        """Replay supplied card IDs from the same opening packs, then let Bolt take its top picks."""
+        if len(prefix) > ROUNDS * PACK:
+            raise ValueError("redraft prefix exceeds a complete draft")
         d = PracticeDraft(self.source, self.bots, self.coach_model, self.n_cards, self.seed)
+        for card in prefix:
+            pack = d.human_pack()
+            if card not in pack:
+                raise ValueError(f"redraft prefix card {card} was not offered at pick {d.position}")
+            d.pick(pack.index(card))
         while not d.done:
             d.pick(None)
         return d
